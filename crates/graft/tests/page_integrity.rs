@@ -543,3 +543,65 @@ fn strict_snapshot_verification_checks_cached_empty_segment() {
         Err(GraftErr::Logical(LogicalErr::InvalidMerkleCommit { .. }))
     ));
 }
+
+/// Median of five batches of warm reads through the normal volume reader.
+#[test]
+#[ignore = "release timing measurement"]
+fn cached_read_timing() {
+    use std::{hint::black_box, time::Instant};
+
+    for count in [10, 2_000, 40_000] {
+        let fixture = Fixture::new();
+        let (runtime, volume) = fixture.peer(false);
+        let mut tx = runtime.volume_writer(volume.vid.clone()).unwrap();
+        for i in 1..=count {
+            tx.write_page(PageIdx::try_new(i).unwrap(), Page::test_filled(42))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        runtime.volume_push(volume.vid.clone()).unwrap();
+        let reader = runtime.volume_reader(volume.vid).unwrap();
+        let pageidx = PageIdx::try_new(count / 2).unwrap();
+        assert_eq!(reader.read_page(pageidx).unwrap(), Page::test_filled(42));
+        let mut samples = [0.0; 5];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..2_000 {
+                black_box(reader.read_page(black_box(pageidx)).unwrap());
+            }
+            *sample = start.elapsed().as_secs_f64() * 1e6 / 2_000.0;
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "{count} pages: {:.2} us/read (samples {samples:.2?})",
+            samples[2]
+        );
+    }
+}
+
+#[test]
+fn cached_read_and_hydrate_reject_changed_page_bytes() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let (peer, volume) = fixture.peer(true);
+    peer.volume_pull(volume.vid.clone()).unwrap();
+    let reader = peer.volume_reader(volume.vid).unwrap();
+    assert_eq!(
+        reader.read_page(PageIdx::FIRST).unwrap(),
+        Page::test_filled(1)
+    );
+    assert!(
+        peer.storage_for_test()
+            .corrupt_page(reader.snapshot(), PageIdx::FIRST, Page::test_filled(2))
+            .unwrap()
+    );
+    assert!(matches!(
+        reader.read_page(PageIdx::FIRST),
+        Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
+    ));
+    assert!(matches!(
+        peer.snapshot_hydrate(reader.snapshot().clone()),
+        Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
+    ));
+}

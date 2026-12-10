@@ -60,7 +60,7 @@ pub fn compute_leaf_hash(pageidx: PageIdx, page: &Page) -> [u8; 32] {
 }
 ```
 
-Leaf hashes are stored in the `Commit` struct as a `LeafHashIndex` -- a flat,
+On the remote, a `Commit` stores leaf hashes as a `LeafHashIndex` -- a flat,
 sorted byte buffer where each entry is 36 bytes (4 bytes `PageIdx` + 32 bytes
 hash). Binary search provides O(log n) lookup by page index.
 
@@ -126,63 +126,41 @@ Verification happens at three distinct points in the data lifecycle:
 
 ### 1. Fetch-Time Verification
 
-When a segment frame is fetched from the remote (`FetchSegment` action),
-each page is verified against its leaf hash before being written to local
-storage:
+When a client fetches commit metadata, it validates the leaf indexes, page
+sets and commit bindings before storing the batch. For a verified Merkle
+commit, Fjall stores a marked commit header and writes the segment ID and
+32-byte hash into each corresponding `page_versions` row in the same batch.
+A page-count-only commit needs just the header. The remote encoding is the
+same for all clients.
 
-```rust
-// In FetchSegment::run()
-for (pageidx, page) in pageidxs.zip(pages) {
-    if !self.leaf_hashes.is_empty() {
-        let expected = self.leaf_hashes.get(pageidx).ok_or_else(|| {
-            LogicalErr::MissingLeafHash { sid, pageidx }
-        })?;
-        let actual = compute_leaf_hash(pageidx, &page);
-        if actual != expected {
-            return Err(LogicalErr::PageIntegrity {
-                sid, pageidx, expected, actual,
-            }.into());
-        }
-    }
-    batch.write_page(sid, pageidx, page);
-}
-```
-
-This is the primary defense against remote tampering. Pages that fail
-verification are never written to local storage.
+When the client downloads a frame, it looks up each expected leaf using the
+log, LSN and page index. It checks every page before publishing the frame to
+the cache. Old stores with inline indexes continue to use those indexes.
 
 ### 2. Cache-Hit Verification
 
-When a page is read from local storage (cache hit in `Runtime::read_page`),
-it is verified against its leaf hash:
-
-```rust
-// In Runtime::read_page()
-if !commit.leaf_hashes.is_empty() {
-    let expected = commit.leaf_hashes.get(pageidx).ok_or_else(|| {
-        LogicalErr::MissingLeafHash { sid, pageidx }
-    })?;
-    let actual = compute_leaf_hash(pageidx, &page);
-    if actual != expected {
-        return Err(LogicalErr::PageIntegrity {
-            sid, pageidx, expected, actual,
-        }.into());
-    }
-}
-```
-
-This catches local storage corruption (bit rot, disk errors) and provides
-defense-in-depth in case a page was somehow written to storage without
-fetch-time verification.
+On a cache hit for a verified Merkle page, the page-version lookup supplies
+both the segment ID and the expected hash. The reader hashes the cached bytes
+together with the page index and compares the result with the expected hash.
+For an old, empty page-version row, the reader loads the corresponding commit
+and checks its inline index. This dual-read path requires no migration at
+startup.
 
 If `require_leaf_hashes` is enabled and the commit has no leaf hashes, the
 read is rejected with `LogicalErr::MissingLeafHashes`.
 
-### 3. Post-Hydrate Verification
+### 3. Hydration and audit
 
-After hydration the runtime verifies each nonempty leaf index against the
-commit hash and checks the cached pages visible in the snapshot against their
-leaves. Overwritten and truncated pages can be absent from the cache.
+Hydration walks the commit headers to determine which pages are visible.
+It verifies cached bytes for those pages and downloads missing frames, checking
+all downloaded pages before caching them. A verified header lets hydration reuse
+the binding established at fetch or push. For old inline Merkle indexes,
+hydration still checks the binding. Strict readers also enforce their policy
+when opening a permissively populated store.
+
+A full `graft_audit` reconstructs each indexed commit, verifies its root and
+metadata, and checks its visible cached pages. Overwritten and truncated page
+bytes can be absent from the cache.
 
 ## Trust Boundary
 
@@ -228,7 +206,7 @@ that has observed the boundary refuses that commit.
   The per-page overhead is on the order of microseconds.
 - **Merkle tree construction** -- built once per commit during push. Cost is
   O(n) in the number of pages, dominated by leaf hashing.
-- **Post-hydrate verification** -- checks the visible cached pages and their commit indexes. This is a one-time cost after hydration, not on the hot path.
+- **Hydration** -- reads commit headers and checks visible cached pages and downloaded frames. Full commit reconstruction is reserved for audit and callers that request the complete commit.
 
 ### Storage Overhead
 
@@ -243,13 +221,29 @@ that has observed the boundary refuses that commit.
 
 On the read hot path (`read_page`), verification requires:
 
-1. One binary search in the `LeafHashIndex` (O(log n) comparisons on 36-byte
-   entries).
-2. One BLAKE3 hash of `4 + PAGE_SIZE` bytes.
-3. One 32-byte comparison.
+1. One indexed seek for the page version visible to the snapshot.
+2. One lookup for the cached page bytes.
+3. One BLAKE3 hash of the page index and page bytes, then a 32-byte comparison.
 
-This is lightweight relative to the cost of a page cache miss (which
-involves a remote fetch, decompression, and I/O).
+These operations use fixed-size page-version values for newly stored Merkle
+commits. Full-commit callers, including audit and checkpoint equality checks,
+reassemble the ordered leaf index from the page versions. Each indexed row
+carries a segment ID in addition to the hash.
+
+The ignored `cached_read_timing` integration test pushes one commit of each
+size, warms a single middle page, and times five batches of 2,000 reads through
+the volume reader. The table gives the median in microseconds per read. Both
+release binaries ran consecutively on CPU 4 on the same development machine.
+
+| Pages in commit | Before | After |
+| ---: | ---: | ---: |
+| 10 | 4.94 | 4.88 |
+| 2,000 | 10.40 | 4.66 |
+| 40,000 | 77.92 | 5.89 |
+
+Unpinned baseline runs varied considerably under load. To repeat the timing
+on Linux with the same affinity, run
+`taskset -c 4 cargo test --release -p graft --features testutil --test page_integrity cached_read_timing -- --ignored --nocapture`.
 
 ## Configuration
 

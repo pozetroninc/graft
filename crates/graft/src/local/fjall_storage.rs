@@ -4,7 +4,7 @@ use crate::{
     core::{
         LogId, PageCount, PageIdx, SegmentId, VolumeId,
         checksum::{Checksum, ChecksumBuilder},
-        commit::{Commit, SegmentIdx, SegmentRangeRef},
+        commit::{Commit, LeafHashIndex, SegmentIdx, SegmentRangeRef},
         commit_hash::CommitHash,
         logref::LogRef,
         lsn::{LSN, LSNRangeExt, LSNSet},
@@ -14,7 +14,7 @@ use crate::{
     local::fjall_storage::{
         fjall_typed::{ReadableExt, TypedIter, TypedKeyspace, TypedValIter, WriteBatchExt},
         keys::PageVersion,
-        values::LogIntegrity,
+        values::{LogIntegrity, PageLeaf, StoredCommit},
     },
 };
 use bytestring::ByteString;
@@ -68,11 +68,11 @@ struct Keyspaces {
     log_integrity: TypedKeyspace<LogId, LogIntegrity>,
 
     /// This keyspace stores commits
-    log: TypedKeyspace<LogRef, Commit>,
+    log: TypedKeyspace<LogRef, StoredCommit>,
 
     /// This keyspace is an index mapping pages to the latest commit that
     /// modified said page.
-    page_versions: TypedKeyspace<PageVersion, ()>,
+    page_versions: TypedKeyspace<PageVersion, PageLeaf>,
 
     /// This keyspace stores Pages
     pages: TypedKeyspace<PageKey, Page>,
@@ -205,10 +205,10 @@ impl FjallStorage {
     }
 
     pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>, FjallStorageErr> {
-        let Some(commit) = self.read().get_commit(&logref.log, logref.lsn)? else {
+        let Some(page_count) = self.read().page_count(&logref.log, logref.lsn)? else {
             return Ok(None);
         };
-        let snapshot = Snapshot::new(logref.log, LSN::FIRST..=logref.lsn, commit.page_count);
+        let snapshot = Snapshot::new(logref.log, LSN::FIRST..=logref.lsn, page_count);
         self.volume_from_snapshot(&snapshot).map(Some)
     }
 
@@ -227,6 +227,49 @@ impl FjallStorage {
         batch.write_volume(volume.clone());
         batch.commit()?;
         Ok(volume)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PageHashes {
+    Inline(LeafHashIndex),
+    Indexed(LogRef),
+}
+
+impl StoredCommit {
+    fn has_leaf_hashes(&self) -> bool {
+        if self.verified {
+            self.header.nonempty_segment().is_some()
+        } else {
+            !self.header.leaf_hashes.is_empty()
+        }
+    }
+
+    pub(crate) fn page_hashes(&self) -> PageHashes {
+        if self.verified {
+            PageHashes::Indexed(self.header.logref())
+        } else {
+            PageHashes::Inline(self.header.leaf_hashes.clone())
+        }
+    }
+}
+
+impl PageHashes {
+    pub(crate) fn verify_page(
+        &self,
+        reader: &ReadGuard<'_>,
+        sid: &SegmentId,
+        pageidx: PageIdx,
+        page: &Page,
+    ) -> Result<(), FjallStorageErr> {
+        match self {
+            Self::Inline(leaves) => leaves.verify_page(sid, pageidx, page)?,
+            Self::Indexed(commit) => {
+                let hash = reader.page_leaf(commit, sid, pageidx)?;
+                LeafHashIndex::verify_hash(sid, pageidx, page, hash)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -356,9 +399,10 @@ impl<'a> ReadGuard<'a> {
         // strictly earlier than the latest local LSN. If they are equal, then
         // the local log has been entirely pushed to the remote, and we should
         // only read from the remote log.
-        if let Some(latest) = self.latest_commit(&volume.local)?
-            && local_watermark < Some(latest.lsn)
+        if let Some(stored) = self.latest_header(&volume.local)?
+            && local_watermark < Some(stored.header.lsn)
         {
+            let latest = stored.header;
             let local_lsns = if let Some(local_watermark) = local_watermark {
                 // if we have a local watermark, then the local lsn range should
                 // be from local_watermark.next() to latest.
@@ -381,12 +425,12 @@ impl<'a> ReadGuard<'a> {
             }
             Ok(snapshot)
         } else if let Some(remote_lsn) = remote_lsn
-            && let Some(remote) = self.get_commit(&volume.remote, remote_lsn)?
+            && let Some(page_count) = self.page_count(&volume.remote, remote_lsn)?
         {
             Ok(Snapshot::new(
                 volume.remote,
-                LSN::FIRST..=remote.lsn,
-                remote.page_count,
+                LSN::FIRST..=remote_lsn,
+                page_count,
             ))
         } else {
             Ok(Snapshot::empty())
@@ -395,17 +439,62 @@ impl<'a> ReadGuard<'a> {
 
     /// Lookup the latest commit for a Log
     pub fn latest_commit(&self, log: &LogId) -> Result<Option<Commit>, FjallStorageErr> {
+        self.latest_header(log)?
+            .map(|stored| self.full_commit(stored))
+            .transpose()
+    }
+
+    fn latest_header(&self, log: &LogId) -> Result<Option<StoredCommit>, FjallStorageErr> {
         self.snapshot
             .prefix(&self.ks().log, log)
             .values()
-            .err_into()
             .try_next()
     }
 
-    /// Retrieve a specific commit
+    pub(crate) fn commit_header(&self, key: &LogRef) -> Result<StoredCommit, FjallStorageErr> {
+        self.snapshot
+            .get(&self.ks().log, key)?
+            .ok_or_else(|| LogicalErr::InvalidMerkleCommit { commit: key.clone() }.into())
+    }
+
+    fn page_leaf(
+        &self,
+        commit: &LogRef,
+        sid: &SegmentId,
+        pageidx: PageIdx,
+    ) -> Result<[u8; 32], FjallStorageErr> {
+        self.snapshot
+            .get_owned(
+                &self.ks().page_versions,
+                PageVersion::new(commit.log.clone(), pageidx, commit.lsn),
+            )?
+            .filter(|value| value.sid.as_ref() == Some(sid))
+            .map(|value| value.hash)
+            .ok_or_else(|| LogicalErr::MissingLeafHash { sid: sid.clone(), pageidx }.into())
+    }
+
+    fn full_commit(&self, stored: StoredCommit) -> Result<Commit, FjallStorageErr> {
+        let mut commit = stored.header;
+        if stored.verified
+            && let Some(idx) = commit.nonempty_segment()
+        {
+            let key = commit.logref();
+            let leaves = idx
+                .pageset
+                .iter()
+                .map(|pageidx| Ok((pageidx, self.page_leaf(&key, &idx.sid, pageidx)?)))
+                .collect::<Result<Vec<_>, FjallStorageErr>>()?;
+            commit.leaf_hashes = LeafHashIndex::new(&leaves);
+        }
+        Ok(commit)
+    }
+
+    /// Retrieve a specific commit, including its original leaf index.
     pub fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>, FjallStorageErr> {
         self.snapshot
-            .get_owned(&self.ks().log, LogRef::new(log.clone(), lsn))
+            .get_owned(&self.ks().log, LogRef::new(log.clone(), lsn))?
+            .map(|stored| self.full_commit(stored))
+            .transpose()
     }
 
     /// Iterates through all of the commits reachable by the provided `Snapshot`
@@ -414,6 +503,14 @@ impl<'a> ReadGuard<'a> {
         &self,
         snapshot: &Snapshot,
     ) -> impl Iterator<Item = Result<Commit, FjallStorageErr>> {
+        self.commit_headers(snapshot)
+            .map(|stored| self.full_commit(stored?))
+    }
+
+    pub(crate) fn commit_headers(
+        &self,
+        snapshot: &Snapshot,
+    ) -> impl Iterator<Item = Result<StoredCommit, FjallStorageErr>> {
         snapshot.iter().flat_map(move |entry| {
             // the snapshot range is in the form `low..=high` but the log orders
             // LSNs in reverse. thus we need to flip the range when passing it
@@ -435,7 +532,8 @@ impl<'a> ReadGuard<'a> {
         // we remove pages from this set as we iterate through commits.
         let mut pages = PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST);
 
-        self.commits(snapshot).try_filter_map(move |commit| {
+        self.commit_headers(snapshot).try_filter_map(move |stored| {
+            let commit = stored.header;
             // if we have found all pages, we are done
             if pages.is_empty() {
                 return Ok(None);
@@ -478,7 +576,15 @@ impl<'a> ReadGuard<'a> {
     pub(crate) fn log_boundary(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
         match self.snapshot.get(&self.ks().log_integrity, log)? {
             Some(record) => Ok(record.leaf_hash_min_lsn),
-            None => self.legacy_log_boundary(log),
+            None => {
+                // Re-read under the write lock before recording the migration.
+                // Another fetch may already have established an earlier boundary.
+                let writer = self.storage.read_write();
+                let mut batch = self.storage.batch();
+                let boundary = writer.stage_log_boundary(&mut batch, log, None)?;
+                batch.commit()?;
+                Ok(boundary)
+            }
         }
     }
 
@@ -492,24 +598,26 @@ impl<'a> ReadGuard<'a> {
                 boundary = boundary.into_iter().chain(volume.leaf_hash_min_lsn).min();
             }
         }
-        let first = self.first_matching_lsn(log, Commit::establishes_leaf_hash_boundary)?;
+        let first = self.first_matching_lsn(log, |stored| {
+            stored.has_leaf_hashes() || stored.header.leaf_hashes_required
+        })?;
         Ok(boundary.into_iter().chain(first).min())
     }
 
     /// Find the first (lowest) LSN on a log that has non-empty leaf hashes.
     pub fn first_lsn_with_leaf_hashes(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
-        self.first_matching_lsn(log, |commit| !commit.leaf_hashes.is_empty())
+        self.first_matching_lsn(log, StoredCommit::has_leaf_hashes)
     }
 
     fn first_matching_lsn(
         &self,
         log: &LogId,
-        predicate: impl Fn(&Commit) -> bool,
+        predicate: impl Fn(&StoredCommit) -> bool,
     ) -> Result<Option<LSN>, FjallStorageErr> {
         for commit in self.snapshot.prefix(&self.ks().log, log).values().rev() {
             let commit = commit?;
             if predicate(&commit) {
-                return Ok(Some(commit.lsn));
+                return Ok(Some(commit.header.lsn));
             }
         }
         Ok(None)
@@ -520,6 +628,17 @@ impl<'a> ReadGuard<'a> {
         snapshot: &Snapshot,
         pageidx: PageIdx,
     ) -> Result<Option<Commit>, FjallStorageErr> {
+        match self.search_page_version(snapshot, pageidx)? {
+            Some((key, _)) => self.full_commit(self.commit_header(&key)?).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn search_page_version(
+        &self,
+        snapshot: &Snapshot,
+        pageidx: PageIdx,
+    ) -> Result<Option<(LogRef, PageLeaf)>, FjallStorageErr> {
         for entry in snapshot.iter() {
             let log = &entry.log;
             let lsns = &entry.lsns;
@@ -529,17 +648,12 @@ impl<'a> ReadGuard<'a> {
             let low = PageVersion::new(log.clone(), pageidx, *lsns.start());
             let high = PageVersion::new(log.clone(), pageidx, *lsns.end());
 
-            if let Some(pv) = self
+            if let Some((version, leaf)) = self
                 .snapshot
                 .range(&self.ks().page_versions, high..=low)
-                .keys()
                 .try_next()?
             {
-                // return the commit associated with this page version
-                return Ok(Some(
-                    self.get_commit(log, pv.lsn)?
-                        .expect("BUG: page version index references non-existing commit"),
-                ));
+                return Ok(Some((LogRef::new(version.log, version.lsn), leaf)));
             }
         }
         Ok(None)
@@ -561,7 +675,10 @@ impl<'a> ReadGuard<'a> {
 
     /// Retrieve the `PageCount` of a Volume at a particular LSN.
     pub fn page_count(&self, log: &LogId, lsn: LSN) -> Result<Option<PageCount>, FjallStorageErr> {
-        Ok(self.get_commit(log, lsn)?.map(|c| c.page_count()))
+        Ok(self
+            .snapshot
+            .get_owned(&self.ks().log, LogRef::new(log.clone(), lsn))?
+            .map(|c| c.header.page_count))
     }
 
     pub fn checksum(&self, snapshot: &Snapshot) -> Result<Checksum, FjallStorageErr> {
@@ -623,6 +740,12 @@ impl<'a> WriteBatch<'a> {
     }
 
     pub fn write_commit(&mut self, commit: Commit) {
+        self.store_commit(commit, false);
+    }
+
+    // Only split a binding checked at fetch or built for a successful push.
+    // Forks may have reassigned the original log and LSN.
+    fn store_commit(&mut self, mut commit: Commit, verified: bool) {
         // keep the checkpoint index up to date
         for &checkpoint in commit.checkpoints() {
             self.batch.insert_typed(
@@ -632,19 +755,35 @@ impl<'a> WriteBatch<'a> {
             );
         }
 
+        let leaves = if verified {
+            std::mem::take(&mut commit.leaf_hashes)
+        } else {
+            LeafHashIndex::default()
+        };
+        let indexed = !leaves.is_empty();
+        let mut hashes = leaves.iter();
         // keep the page version index up to date
         if let Some(segment_idx) = commit.segment_idx() {
             for pageidx in segment_idx.pageset.iter() {
                 self.batch.insert_typed(
                     &self.ks.page_versions,
                     PageVersion::new(commit.log.clone(), pageidx, commit.lsn),
-                    (),
+                    if indexed {
+                        let (index, hash) = hashes.next().expect("validated leaf index");
+                        assert_eq!(index, pageidx, "validated leaf index");
+                        PageLeaf { sid: Some(segment_idx.sid.clone()), hash }
+                    } else {
+                        PageLeaf::default()
+                    },
                 );
             }
         }
 
-        self.batch
-            .insert_typed(&self.ks.log, commit.logref(), commit);
+        self.batch.insert_typed(
+            &self.ks.log,
+            commit.logref(),
+            StoredCommit { header: commit, verified },
+        );
     }
 
     pub fn write_volume(&mut self, volume: Volume) {
@@ -747,7 +886,9 @@ impl<'a> ReadWriteGuard<'a> {
             }
             commit.verify_leaf_index(required_from)?;
             if existing.is_none() {
-                batch.write_commit(commit);
+                let verified = commit.establishes_leaf_hash_boundary()
+                    || required_from.is_some_and(|min| commit.lsn >= min);
+                batch.store_commit(commit, verified);
             }
         }
         batch.commit()
@@ -922,11 +1063,12 @@ impl<'a> ReadWriteGuard<'a> {
 
         // if we already know about this remote commit (which can happen during
         // recovery), verify that the commit we have is the same as the remote
-        if let Some(existing_remote) = self
+        let existing = self
             .read
-            .snapshot
-            .get_owned(&self.ks().log, remote_commit.logref())?
-            && existing_remote != remote_commit
+            .get_commit(&remote_commit.log, remote_commit.lsn)?;
+        if existing
+            .as_ref()
+            .is_some_and(|stored| stored != &remote_commit)
         {
             return Err(LogicalErr::StoredCommitMismatch { commit: remote_commit.logref() }.into());
         }
@@ -943,7 +1085,10 @@ impl<'a> ReadWriteGuard<'a> {
             .establishes_leaf_hash_boundary()
             .then_some(remote_commit.lsn);
         self.stage_log_boundary(&mut batch, &remote_commit.log, observed)?;
-        batch.write_commit(remote_commit);
+        if existing.is_none() {
+            // The push path built the index and commitment together.
+            batch.store_commit(remote_commit, true);
+        }
         batch.write_volume(volume);
         batch.commit()?;
 
@@ -1071,6 +1216,175 @@ impl<'a> ReadWriteGuard<'a> {
 mod tests {
     use super::*;
     use crate::lsn;
+
+    #[test]
+    fn read_existing_inline_index_after_reopen() {
+        use crate::{
+            core::CommitHashBuilder, remote::RemoteConfig, rt::runtime::Runtime,
+            volume_reader::VolumeRead,
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogId::random();
+        let sid = SegmentId::random();
+        let pageidx = PageIdx::FIRST;
+        let page = Page::test_filled(77);
+        let count = pageidx.pages();
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, count, count);
+        builder.write_page(pageidx, &page);
+        let (hash, leaves) = builder.build_with_leaf_hashes();
+        let commit = Commit::new(log.clone(), LSN::FIRST, count)
+            .with_segment_idx(Some(SegmentIdx::new(
+                sid.clone(),
+                PageSet::from_range(pageidx..=pageidx),
+            )))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(leaves);
+        {
+            // Use the exact key/value types of the old store, bypassing the new writer.
+            let db = Database::builder(dir.path()).open().unwrap();
+            let commits = TypedKeyspace::open(&db, "log", Default::default).unwrap();
+            commits.insert(commit.logref(), commit.clone()).unwrap();
+            let versions = TypedKeyspace::open(&db, "page_versions", Default::default).unwrap();
+            versions
+                .insert(PageVersion::new(log.clone(), pageidx, LSN::FIRST), ())
+                .unwrap();
+            let pages = TypedKeyspace::open(&db, "pages", Default::default).unwrap();
+            pages
+                .insert(PageKey::new(sid.clone(), pageidx), page.clone())
+                .unwrap();
+        }
+        let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = Runtime::new(
+            tokio.handle().clone(),
+            Arc::new(RemoteConfig::Memory.build().unwrap()),
+            storage.clone(),
+            None,
+            true,
+        );
+        let vol = runtime.volume_open(None, None, Some(log.clone())).unwrap();
+        let reader = runtime.volume_reader(vol.vid).unwrap();
+        assert_eq!(runtime.get_commit(&log, LSN::FIRST).unwrap(), Some(commit));
+        assert_eq!(reader.read_page(pageidx).unwrap(), page);
+        runtime.snapshot_hydrate(reader.snapshot().clone()).unwrap();
+        runtime
+            .verify_snapshot_commit_hashes(reader.snapshot())
+            .unwrap();
+        storage
+            .write_page(sid, pageidx, Page::test_filled(78))
+            .unwrap();
+        assert!(matches!(
+            reader.read_page(pageidx),
+            Err(crate::GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
+        ));
+    }
+
+    #[test]
+    fn hydrate_trusts_fetched_binding_but_audit_rechecks_it() {
+        use crate::{core::CommitHashBuilder, remote::RemoteConfig, rt::runtime::Runtime};
+        use std::sync::Arc;
+
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let log = LogId::random();
+        let sid = SegmentId::random();
+        let p = PageIdx::FIRST;
+        let page = Page::test_filled(41);
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, p.pages(), p.pages());
+        builder.write_page(p, &page);
+        let (hash, leaves) = builder.build_with_leaf_hashes();
+        let commit = Commit::new(log.clone(), LSN::FIRST, p.pages())
+            .with_segment_idx(Some(SegmentIdx::new(
+                sid.clone(),
+                PageSet::from_range(p..=p),
+            )))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(leaves);
+        storage
+            .read_write()
+            .store_fetched_commits(&log, vec![commit.clone()], None)
+            .unwrap();
+        assert_eq!(
+            storage
+                .read()
+                .get_commit(&log, LSN::FIRST)
+                .unwrap()
+                .unwrap(),
+            commit
+        );
+        storage.write_page(sid, p, page).unwrap();
+        let key = commit.logref();
+        let mut stored = storage.read().commit_header(&key).unwrap();
+        assert!(stored.verified && stored.header.leaf_hashes.is_empty());
+        stored.header.commit_hash = Some(CommitHash::ZERO);
+        storage.ks.log.insert(key, stored).unwrap();
+
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = Runtime::new(
+            tokio.handle().clone(),
+            Arc::new(RemoteConfig::Memory.build().unwrap()),
+            storage.clone(),
+            None,
+            false,
+        );
+        let snapshot = Snapshot::new(log.clone(), LSN::FIRST..=LSN::FIRST, p.pages());
+        runtime.snapshot_hydrate(snapshot.clone()).unwrap();
+        assert!(matches!(
+            runtime.verify_snapshot_commit_hashes(&snapshot),
+            Err(crate::GraftErr::Logical(
+                LogicalErr::CommitHashMismatch { .. }
+            ))
+        ));
+        // An old-style empty row beneath a verified header must fail closed.
+        storage
+            .ks
+            .page_versions
+            .insert(PageVersion::new(log, p, LSN::FIRST), PageLeaf::default())
+            .unwrap();
+        assert!(matches!(
+            runtime.read_page(&snapshot, p),
+            Err(crate::GraftErr::Logical(LogicalErr::MissingLeafHash { .. }))
+        ));
+    }
+
+    #[test]
+    fn read_persists_absent_legacy_boundary() -> Result<(), FjallStorageErr> {
+        use crate::{remote::RemoteConfig, rt::runtime::Runtime};
+        use std::sync::Arc;
+
+        let storage = Arc::new(FjallStorage::open_temporary()?);
+        let log = LogId::random();
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = Runtime::new(
+            tokio.handle().clone(),
+            Arc::new(RemoteConfig::Memory.build().unwrap()),
+            storage.clone(),
+            None,
+            false,
+        );
+        let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
+        let read = storage.read();
+        assert_eq!(read.log_boundary(&log)?, None);
+        // Even the absence of a boundary is durable. Poison a historical
+        // value so a repeated scan (including on a no-op fetch) would fail.
+        let raw = storage.db.keyspace("log", Default::default)?;
+        use super::fjall_repr::FjallReprRef;
+        raw.insert(LogRef::new(log.clone(), LSN::FIRST).into_slice(), [0xff])?;
+        assert_eq!(read.log_boundary(&log)?, None);
+        assert_eq!(storage.read().log_boundary(&log)?, None);
+        runtime.volume_pull(volume.vid).unwrap();
+        Ok(())
+    }
 
     #[test]
     fn migrate_old_volume_and_commit_boundaries() -> Result<(), FjallStorageErr> {

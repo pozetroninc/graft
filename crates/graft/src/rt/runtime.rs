@@ -80,37 +80,42 @@ impl Runtime {
 
     pub(crate) fn read_page(&self, snapshot: &Snapshot, pageidx: PageIdx) -> Result<Page> {
         let reader = self.storage().read();
-        if let Some(commit) = reader.search_page(snapshot, pageidx)? {
-            let idx = commit
-                .segment_idx()
-                .expect("BUG: commit claims to contain pageidx");
+        let Some((key, leaf)) = reader.search_page_version(snapshot, pageidx)? else {
+            return Ok(Page::EMPTY);
+        };
+        if let Some(sid) = &leaf.sid
+            && let Some(page) = reader.read_page(sid.clone(), pageidx)?
+        {
+            crate::core::LeafHashIndex::verify_hash(sid, pageidx, &page, leaf.hash)?;
+            return Ok(page);
+        }
 
-            snapshot.check_required_leaf_hashes(&commit, self.inner.require_leaf_hashes)?;
-            if let Some(page) = reader.read_page(idx.sid().clone(), pageidx)? {
-                commit.leaf_hashes.verify_page(idx.sid(), pageidx, &page)?;
+        let stored = reader.commit_header(&key)?;
+        let commit = &stored.header;
+        let idx = commit
+            .nonempty_segment()
+            .ok_or(LogicalErr::InvalidMerkleCommit { commit: key })?;
+        let hashes = stored.page_hashes();
+        if !stored.verified {
+            snapshot.check_required_leaf_hashes(commit, self.inner.require_leaf_hashes)?;
+            if let Some(page) = reader.read_page(idx.sid.clone(), pageidx)? {
+                hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
                 return Ok(page);
             }
-
-            // fallthrough to loading the page from the remote
-            let range = idx
-                .frame_for_pageidx(pageidx)
-                .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
-
-            // fetch the segment frame containing the page
-            self.run_action(FetchSegment {
-                range,
-                leaf_hashes: commit.leaf_hashes.clone(),
-            })?;
-
-            // now that we've fetched the segment, read the page again using a
-            // fresh storage reader
-            self.storage()
-                .read()
-                .read_page(idx.sid.clone(), pageidx)?
-                .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx }.into())
-        } else {
-            Ok(Page::EMPTY)
+        } else if leaf.sid.as_ref() != Some(&idx.sid) {
+            return Err(LogicalErr::MissingLeafHash { sid: idx.sid.clone(), pageidx }.into());
         }
+
+        let range = idx
+            .frame_for_pageidx(pageidx)
+            .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+        self.run_action(FetchSegment { range, leaf_hashes: hashes.clone() })?;
+        let reader = self.storage().read();
+        let page = reader
+            .read_page(idx.sid.clone(), pageidx)?
+            .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+        hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
+        Ok(page)
     }
 
     fn run_action<A: Action>(&self, action: A) -> Result<()> {
@@ -303,11 +308,9 @@ impl Runtime {
 
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
         self.run_action(HydrateSnapshot {
-            snapshot: snapshot.clone(),
+            snapshot,
             require_leaf_hashes: self.inner.require_leaf_hashes,
-        })?;
-
-        self.verify_snapshot_commit_hashes(&snapshot)
+        })
     }
 
     /// Verify commit bindings and the leaf hashes of visible cached pages.

@@ -196,6 +196,7 @@ derive_zerocopy_encoding!(
 /// magic + `LogId` + LSN + `vol_pages` + `commit_pages`.
 #[derive(Clone, Debug)]
 pub struct CommitMetadata {
+    commit_pages: PageCount,
     bytes: Vec<u8>,
 }
 
@@ -208,7 +209,7 @@ impl CommitMetadata {
         bytes.extend_from_slice(CBE64::from(lsn).as_bytes());
         bytes.extend_from_slice(&vol_pages.to_u32().to_be_bytes());
         bytes.extend_from_slice(&commit_pages.to_u32().to_be_bytes());
-        Self { bytes }
+        Self { bytes, commit_pages }
     }
 
     /// Returns the raw metadata bytes.
@@ -409,7 +410,9 @@ impl MerkleInclusionProof {
         metadata: &CommitMetadata,
         page_entries: &[(PageIdx, &Page)],
     ) -> bool {
-        if page_entries.len() != self.leaf_page_indices.len() {
+        if self.total_leaves != metadata.commit_pages.to_usize()
+            || page_entries.len() != self.leaf_page_indices.len()
+        {
             return false;
         }
 
@@ -746,6 +749,20 @@ mod tests {
             proof.verify(&hash, &metadata, &[(pageidx!(1), &page)]),
             "proof should verify for correct page"
         );
+    }
+
+    #[test]
+    fn proof_rejects_leaf_count_inconsistent_with_bound_metadata() {
+        let log = LogId::random();
+        let page = Page::test_filled(1);
+        let count = PageCount::new(2);
+        let metadata = CommitMetadata::new(log.clone(), LSN::FIRST, count, count);
+        // The root and hash agree, but only one of the declared two leaves exists.
+        let mut builder = CommitHashBuilder::new(log, LSN::FIRST, count, count);
+        builder.write_page(PageIdx::FIRST, &page);
+        let (hash, tree) = builder.build_with_tree();
+        let proof = tree.proof(&[PageIdx::FIRST]).unwrap();
+        assert!(!proof.verify(&hash, &metadata, &[(PageIdx::FIRST, &page)]));
     }
 
     #[test]

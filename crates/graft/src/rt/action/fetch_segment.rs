@@ -1,8 +1,8 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::core::commit::LeafHashIndex;
 use crate::core::commit::SegmentRangeRef;
+use crate::local::fjall_storage::PageHashes;
 
 use crate::{
     LogicalErr,
@@ -15,7 +15,7 @@ use crate::{
 #[derive(Debug)]
 pub struct FetchSegment {
     pub range: SegmentRangeRef,
-    pub leaf_hashes: LeafHashIndex,
+    pub leaf_hashes: PageHashes,
 }
 
 impl Action for FetchSegment {
@@ -24,6 +24,7 @@ impl Action for FetchSegment {
             .get_segment_range(&self.range.sid, self.range.bytes)
             .await?;
         let mut pages = segment_frame_iter(&bytes);
+        let reader = storage.read();
         let mut batch = storage.batch();
         for pageidx in self.range.pageset.iter() {
             let page = pages
@@ -35,7 +36,7 @@ impl Action for FetchSegment {
                 })?
                 .ok_or_else(|| LogicalErr::PageNotFound { sid: self.range.sid.clone(), pageidx })?;
             self.leaf_hashes
-                .verify_page(&self.range.sid, pageidx, &page)?;
+                .verify_page(&reader, &self.range.sid, pageidx, &page)?;
             batch.write_page(self.range.sid.clone(), pageidx, page);
         }
         batch.commit()?;
@@ -67,7 +68,7 @@ mod tests {
         };
         let result = FetchSegment {
             range,
-            leaf_hashes: LeafHashIndex::default(),
+            leaf_hashes: PageHashes::Inline(Default::default()),
         }
         .run(storage.clone(), remote)
         .await;

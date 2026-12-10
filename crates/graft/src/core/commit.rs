@@ -91,6 +91,15 @@ impl LeafHashIndex {
         let expected = self
             .get(pageidx)
             .ok_or_else(|| LogicalErr::MissingLeafHash { sid: sid.clone(), pageidx })?;
+        Self::verify_hash(sid, pageidx, page, expected)
+    }
+
+    pub(crate) fn verify_hash(
+        sid: &SegmentId,
+        pageidx: PageIdx,
+        page: &Page,
+        expected: [u8; 32],
+    ) -> Result<(), LogicalErr> {
         let actual = compute_leaf_hash(pageidx, page);
         if expected != actual {
             return Err(LogicalErr::PageIntegrity {
