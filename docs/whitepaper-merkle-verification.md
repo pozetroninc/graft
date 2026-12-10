@@ -90,8 +90,9 @@ and preserves the commit history a client has already observed. Our contribution
   inputs, enabling constant-time verification of individual pages on the read
   path without requiring any other pages to be present.
 
-- A **Merkle tree construction** that binds all page hashes for a commit into
-  a single CommitHash, enabling verification of the leaf index at fetch time
+- A **Merkle tree construction** that binds each page hash to its page index
+  and all of them into a single CommitHash, enabling verification of the leaf
+  index, including which page each leaf hash belongs to, at fetch time
   and supporting Merkle inclusion proofs for arbitrary page subsets.
 
 - A **trust-on-first-use (TOFU) boundary** shared by all local volumes
@@ -175,8 +176,8 @@ page, `Pr[H(i || p') = L[i]] <= 2^{-256}` where `H` is BLAKE3.
 
 **Property 2 (Commit binding).** The `CommitHash` uniquely identifies the
 complete set of pages in a commit. Any modification to any page, the page
-count, the log identity, or the LSN produces a different `CommitHash` with
-overwhelming probability.
+index a leaf hash is attached to, the page count, the log identity, or the
+LSN produces a different `CommitHash` with overwhelming probability.
 
 Formally: for any two distinct inputs `(LogId, LSN, PageCount, Pages)` and
 `(LogId', LSN', PageCount', Pages')`, the probability that the resulting
@@ -387,8 +388,9 @@ time is rejected immediately, and the fetch operation fails with a
 
 #### 4.2.1 Merkle Tree Construction
 
-The `CommitHash` is computed by building a Merkle tree over the leaf hashes of
-all pages in a commit, then binding the Merkle root to commit metadata:
+The `CommitHash` is computed by wrapping the leaf hash of each page in a
+commit with its page index, building a Merkle tree over the resulting nodes,
+then binding the Merkle root to commit metadata:
 
 ```
 Algorithm 5: BuildCommitHash
@@ -398,21 +400,27 @@ Output: commit_hash (CommitHash)
 
 1.  metadata <- COMMIT_HASH_MAGIC || log || CBE64(lsn)
                 || vol_pages.to_be_bytes() || commit_pages.to_be_bytes()
-2.  leaves <- []
+2.  nodes <- []
 3.  For each (pageidx, page) in pages (sorted by pageidx):
-4.      leaves.append(ComputeLeafHash(pageidx, page))
-5.  If leaves is empty:
-6.      merkle_root <- BLAKE3("EMPTY_MERKLE")
-7.  Else:
-8.      tree <- MerkleTree.from_leaves(leaves)
-9.      merkle_root <- tree.root()
-10. final_hasher <- BLAKE3.new()
-11. final_hasher.update(metadata)
-12. final_hasher.update(merkle_root)
-13. hash <- final_hasher.finalize()
-14. hash[0] <- 'C'  // CommitHashPrefix
-15. Return CommitHash(hash)
+4.      leaf <- ComputeLeafHash(pageidx, page)
+5.      nodes.append(BLAKE3("graft.merkle.node.v1"
+                            || pageidx.to_u32().to_be_bytes() || leaf))
+6.  If nodes is empty:
+7.      merkle_root <- BLAKE3("EMPTY_MERKLE")
+8.  Else:
+9.      tree <- MerkleTree.from_leaves(nodes)
+10.     merkle_root <- tree.root()
+11. final_hasher <- BLAKE3.new()
+12. final_hasher.update(metadata)
+13. final_hasher.update(merkle_root)
+14. hash <- final_hasher.finalize()
+15. hash[0] <- 'C'  // CommitHashPrefix
+16. Return CommitHash(hash)
 ```
+
+The `LeafHashIndex` stores the leaf hash from line 4, not the node from
+line 5, and the read path compares page bytes with that leaf hash
+(Algorithm 3).
 
 Several design choices merit discussion:
 
@@ -424,13 +432,24 @@ logs, at different LSNs, or with different page counts produces a different
 `CommitHash`. The magic number provides domain separation from other uses of
 BLAKE3 within the system.
 
-**Empty tree sentinel (lines 5--6).** Commits that contain no pages (e.g.,
+**Index-bound nodes (line 5).** Each tree leaf is a node computed over a
+20-byte domain string, the 4-byte big-endian `PageIdx`, and the 32-byte leaf
+hash, a fixed 56-byte input. The page index is already inside the leaf hash,
+but that binding can only be checked against page bytes, which a fetch does
+not have. Binding it again at the node level lets the commit alone fix which
+page index each stored leaf hash belongs to, so the fetch-time check
+(Section 4.2.5) can detect a relabelled leaf index before any page data is
+available. Without it, the tree would cover only the sequence of leaf hash
+values, and a rewritten commit could attach them to different page indexes
+while keeping the same `CommitHash`.
+
+**Empty tree sentinel (lines 6--7).** Commits that contain no pages (e.g.,
 commits that only update the volume's page count) use the hash of the string
 `"EMPTY_MERKLE"` as the Merkle root. This avoids special-casing empty trees
 in the final hash computation and ensures that empty commits still have
 well-defined, deterministic `CommitHash` values.
 
-**Prefix byte (line 14).** The first byte of the `CommitHash` is overwritten
+**Prefix byte (line 15).** The first byte of the `CommitHash` is overwritten
 with the ASCII byte `'C'` (0x43). This serves as a type tag in the Graft
 identifier system, enabling `CommitHash` values to be distinguished from other
 identifier types (e.g., `LogId`, `VolumeId`, `SegmentId`) when encoded in
@@ -452,11 +471,13 @@ guaranteed by the `CommitHashPrefix` byte occupying the most significant
 position: since the prefix `'C'` (0x43) is nonzero, the base58 encoding
 always uses the full 44 characters.
 
-Example `CommitHash` values from the test suite:
+Example `CommitHash` value from the test suite:
 
 - Empty commit: `5XLfiYoRNuPT236PErRR4MDrx3SRnoCjtzg2tDwAoBf8`
-- Single page: `5XZNaGb3NvnQbzY4pnqKT64aJq9XiY3whDWGjCj3KLNt`
-- Two pages: `5ZGDFuqfYg5tEdN8giQVf8m9eppf8yPmAgwhhf9WdFxF`
+
+The empty commit uses the sentinel root and is unaffected by the index-bound
+nodes. Vectors for commits with pages are in `test_commit_hash_builder_table`
+in `crates/graft/src/core/commit_hash.rs`.
 
 #### 4.2.3 Merkle Inclusion Proofs
 
@@ -489,16 +510,18 @@ Output: boolean
 2.  For each expected_pidx in proof.leaf_page_indices:
 3.      Find (pidx, page) in page_entries where pidx == expected_pidx
 4.      If not found: return false
-5.      leaf_hashes.append(ComputeLeafHash(expected_pidx, page))
-6.  merkle_proof <- Deserialize(proof.proof_bytes)
-7.  computed_root <- merkle_proof.root(proof.leaf_positions,
-                                       leaf_hashes, proof.total_leaves)
-8.  final_hasher <- BLAKE3.new()
-9.  final_hasher.update(metadata)
-10. final_hasher.update(computed_root)
-11. hash <- final_hasher.finalize()
-12. hash[0] <- 'C'
-13. Return CommitHash(hash) == commit_hash
+5.      leaf <- ComputeLeafHash(expected_pidx, page)
+6.      nodes.append(BLAKE3("graft.merkle.node.v1"
+                            || expected_pidx.to_be_bytes() || leaf))
+7.  merkle_proof <- Deserialize(proof.proof_bytes)
+8.  computed_root <- merkle_proof.root(proof.leaf_positions,
+                                       nodes, proof.total_leaves)
+9.  final_hasher <- BLAKE3.new()
+10. final_hasher.update(metadata)
+11. final_hasher.update(computed_root)
+12. hash <- final_hasher.finalize()
+13. hash[0] <- 'C'
+14. Return CommitHash(hash) == commit_hash
 ```
 
 The inclusion proof verification (Algorithm 7) reconstructs the exact
@@ -525,13 +548,17 @@ Proof Wire Format:
 
 The serialization includes both the leaf positions (indices into the Merkle
 tree's leaf array) and the corresponding `PageIdx` values, enabling the
-verifier to reconstruct leaf hashes from page data without knowing the tree's
-internal leaf ordering.
+verifier to reconstruct leaf hashes and their index-bound nodes from page
+data without knowing the tree's internal leaf ordering.
 
 #### 4.2.5 Snapshot Verification After Hydration
 
-Fetch checks a nonempty leaf index against the segment page indices and
-recomputes the commit hash from those leaves and the supplied metadata.
+Fetch checks that the keys of a nonempty leaf index equal the segment page
+indices, wraps each stored leaf hash with its page index into a node, and
+recomputes the commit hash from those nodes and the supplied metadata. A leaf
+index whose hashes were moved to different page indexes fails here with a
+commit-hash mismatch, before anything is stored. A commit whose leaf-indexed
+page set contains an index above its own page count is also rejected.
 After hydration, the runtime checks this binding and verifies every visible
 cached page of a Merkle commit against its leaf. Pages hidden by later
 writes or truncation can be absent. Both checks use the supplied commit as
@@ -576,6 +603,15 @@ Mixed-version writers on one log are unsupported. A pre-Merkle writer can
 publish a commit with pages and no leaves after the boundary, but Merkle-aware
 clients that have observed the boundary will refuse that commit.
 
+The index-bound nodes (Section 4.2.1) changed the Merkle `CommitHash` in
+place, with no new prefix or version field. The Merkle format had not been
+merged or released, so no compatibility path is provided: Merkle commits
+written by earlier development builds fail fetch with a commit-hash mismatch.
+Copies already held in a local store are not re-checked on read; they fail at
+audit or when a checkpoint is fetched again, so local stores written by those
+builds should be discarded. Legacy commits with the flat hash and an empty leaf index, and the zero-page
+hash, are unaffected.
+
 ---
 
 ## 5. Security Analysis
@@ -613,7 +649,9 @@ log identity, or the LSN.*
 *Proof.* The `CommitHash` is computed as:
 
 ```
-CommitHash = H(metadata || MerkleRoot(H(i_1 || p_1), ..., H(i_n || p_n)))
+CommitHash = H(metadata || MerkleRoot(N(i_1, H(i_1 || p_1)), ..., N(i_n, H(i_n || p_n))))
+
+N(i, l) = H("graft.merkle.node.v1" || i || l)
 ```
 
 where `metadata` encodes the `LogId`, `LSN`, volume `PageCount`, and commit
@@ -631,6 +669,13 @@ changes the `CommitHash`.
 in the Merkle tree, changing the root. Even if two pages have identical
 content, their leaf hashes differ due to the `PageIdx` prefix (domain
 separation).
+
+**(b') Page index relabelling.** A verifier at fetch time holds the leaf
+index but no pages, so it hashes stored leaf values rather than pages.
+Attaching a stored leaf hash `l` to a different index `i' != i` changes the
+node from `N(i, l)` to `N(i', l)`, which changes the root and the
+`CommitHash`. This holds without any page data, which is why the index is
+bound at the node level as well as inside the leaf hash.
 
 **(c) Page count modification.** The volume `PageCount` and commit `PageCount`
 are encoded in the metadata, which is an input to the final hash. Changing
@@ -699,8 +744,13 @@ For Graft's use case, the relevant benchmark is hashing a 4100-byte input
 | Operation | Input Size | Expected Latency |
 |-----------|-----------|-------------------|
 | Leaf hash computation | 4100 bytes | ~1 us |
+| Index-bound node (per page) | 56 bytes | well under 1 us |
 | Merkle root (100 pages) | 100 x 32 bytes | ~3 us |
 | Merkle root (10,000 pages) | 10,000 x 32 bytes | ~50 us |
+
+The node hash (20-byte domain string, 4-byte `PageIdx`, 32-byte leaf hash)
+adds one BLAKE3 call per page at push and again when fetch rebuilds the root.
+It is not on the read path. The Merkle root rows exclude it.
 
 The per-page leaf hash computation of approximately 1 us is the dominant
 verification cost on the read path, as it is performed on every page read.
@@ -788,7 +838,11 @@ pages, making it practical even for very large commits.
 
 The client can verify the leaf index against the supplied commit hash before
 fetching page data. A remote can generate matching metadata, hashes and
-pages for a previously unseen commit. Full hydration uses the same reference
+pages for a previously unseen commit. Binding page indexes into the Merkle
+nodes does not change this: it stops a commit from being relabelled under its
+existing `CommitHash`, but a remote that rewrites a commit and recomputes a
+fresh, self-consistent `CommitHash` is not detected unless the client already
+stores a different commit at that LSN. Full hydration uses the same reference
 and therefore gives no additional assurance about its origin.
 
 The Merkle inclusion proof mechanism (Section 4.2.3) provides a partial
@@ -921,5 +975,6 @@ https://github.com/antouhou/rs-merkle
 | `VolumeId` | 128-bit volume identifier |
 | `CommitHash` | 32-byte commit identifier (1-byte prefix + 31-byte hash) |
 | `LeafHashIndex` | Sorted array of `(PageIdx, H(PageIdx \|\| Page))` entries |
+| `N(i, l)` | Index-bound Merkle node `H("graft.merkle.node.v1" \|\| i \|\| l)` |
 | `n` | Number of pages in a commit |
 | `2^{k}` | Two raised to the power `k` |

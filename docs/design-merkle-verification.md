@@ -26,15 +26,20 @@ the client checks them. The checks establish three properties:
   commit already stored at the same log and LSN. Once the client records a
   boundary, later commits with a segment must supply leaf hashes.
 
-- **Page reordering** -- each leaf hash includes the `PageIdx` in its
-  preimage, so swapping two pages produces different hashes.
+- **Page reordering and relabelling** -- each leaf hash includes the
+  `PageIdx` in its preimage, so swapping two pages produces different hashes.
+  Each Merkle node also includes the `PageIdx`, so attaching the stored leaf
+  hashes to different page indexes changes the root and fails at fetch.
 
 ### Not Defended Against
 
 - **Writer authentication** -- commits are unsigned and the client has no
   independently pinned head. A remote can supply a self-consistent new
   commit and matching pages, including on a log with an established boundary.
-  Strict mode requires verification metadata even on the first fetch.
+  The index-bound nodes do not change this: a remote that rewrites a commit
+  and recomputes a fresh, self-consistent `CommitHash` is not detected, unless
+  the client already stores a different commit at that log and LSN. Strict
+  mode requires verification metadata even on the first fetch.
 
 - **Server-side access control** -- the system verifies integrity, not
   authorization. It does not prevent unauthorized reads or writes at the
@@ -66,8 +71,25 @@ hash). Binary search provides O(log n) lookup by page index.
 
 ### Merkle Tree
 
-Leaf hashes are assembled into a Merkle tree using BLAKE3 as the hash
-function (via `rs-merkle`). The tree structure enables two things:
+Leaf hashes are not used as tree leaves directly. Each one is first wrapped
+with its page index into an index-bound node:
+
+```
+node = BLAKE3("graft.merkle.node.v1" || BE32(pageidx) || leaf_hash)
+```
+
+The nodes, in page order, are assembled into a Merkle tree using BLAKE3 as
+the hash function (via `rs-merkle`). The leaf hash itself is unchanged, and
+the `LeafHashIndex` still stores leaf hashes, not nodes.
+
+The page index is already inside the leaf hash, but that binding can only be
+checked against page bytes, which a fetch does not have. Binding it again at
+the node level means the commit alone fixes which page index each stored leaf
+hash belongs to, so fetch can check it before any page data is available.
+Without it, a rewritten commit could move a leaf hash to a page index that no
+reader ever compares with page bytes and keep the same `CommitHash`.
+
+The tree structure enables two things:
 
 1. Computing a single `CommitHash` that covers all pages.
 2. Generating inclusion proofs for subsets of pages (used for future
@@ -84,18 +106,21 @@ Merkle root:
 ```
 CommitHash = BLAKE3(metadata || merkle_root)
 
-metadata = MAGIC || LogId || LSN || vol_pages || commit_pages
+metadata    = MAGIC || LogId || LSN || vol_pages || commit_pages
+merkle_root = root over node(pageidx, leaf_hash) in page order
 ```
 
 The first byte of the resulting hash is replaced with the `CommitHashPrefix`
 (`'C'` = `0x43`) to make commit hashes visually distinguishable and
 self-describing in their base58 encoding.
 
-This two-phase structure (leaf hashes -> Merkle root -> `CommitHash`) means:
+This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
+`CommitHash`) means:
 
 - **Leaf hashes** can verify individual pages on the read path without
   touching other pages or reconstructing the tree.
-- **CommitHash** binds the indexed leaves and commit metadata at fetch time.
+- **CommitHash** binds each leaf hash to its page index, and the whole set to
+  the commit metadata, at fetch time.
 
 The `CommitHashBuilder` enforces that pages are written in sorted order by
 `PageIdx`, ensuring deterministic tree construction:
@@ -116,8 +141,9 @@ pub fn write_page(&mut self, pageidx: PageIdx, page: &Page) {
 The system supports generating and verifying Merkle inclusion proofs for
 arbitrary subsets of pages via `CommitMerkleTree::proof()` and
 `MerkleInclusionProof::verify()`. Proofs are serializable to bytes for
-transport. Verification reconstructs the Merkle root from the proof and the
-provided page data, then checks that `BLAKE3(metadata || reconstructed_root)`
+transport. Verification recomputes each leaf hash from the provided page
+data, wraps it with its page index into a node, reconstructs the Merkle root
+from the proof and those nodes, then checks that `BLAKE3(metadata || reconstructed_root)`
 matches the expected `CommitHash`.
 
 ## Verification Points
@@ -127,7 +153,13 @@ Verification happens at three distinct points in the data lifecycle:
 ### 1. Fetch-Time Verification
 
 When a client fetches commit metadata, it validates the leaf indexes, page
-sets and commit bindings before storing the batch. For a verified Merkle
+sets and commit bindings before storing the batch. The page indexes in the
+segment's page set must equal the keys of the leaf index. The client wraps
+each stored leaf hash with its page index, rebuilds the root, and compares
+the resulting `CommitHash` with the one in the commit; a leaf index whose
+hashes were moved to other page indexes fails here with a commit-hash
+mismatch. A commit whose leaf-indexed page set contains an index above its
+own page count is also rejected. For a verified Merkle
 commit, Fjall stores a marked commit header and writes the segment ID and
 32-byte hash into each corresponding `page_versions` row in the same batch.
 A page-count-only commit needs just the header. The remote encoding is the
@@ -196,6 +228,15 @@ Mixed-version writers on one log are unsupported. If a pre-Merkle writer
 pushes a commit with pages after the log has a boundary, a Merkle-aware client
 that has observed the boundary refuses that commit.
 
+Binding the page index into each Merkle node changed the Merkle `CommitHash`
+in place, without a new prefix or version field. The Merkle format had not
+been merged or released, so there is no compatibility path: Merkle commits
+written by earlier builds of this branch fail at fetch with a commit-hash
+mismatch. Copies already held in a local store are not re-checked on read;
+they fail at audit or when a checkpoint is fetched again, so local stores
+written by those builds should be discarded. Legacy commits with the flat hash and an empty leaf index are
+unaffected, as is the zero-page hash computed with the empty-tree sentinel.
+
 ## Performance
 
 ### Compute Overhead
@@ -205,7 +246,10 @@ that has observed the boundary refuses that commit.
   hardware it processes data at memory bandwidth (~5-7 GB/s single-threaded).
   The per-page overhead is on the order of microseconds.
 - **Merkle tree construction** -- built once per commit during push. Cost is
-  O(n) in the number of pages, dominated by leaf hashing.
+  O(n) in the number of pages, dominated by leaf hashing. Wrapping each leaf
+  in an index-bound node adds one BLAKE3 hash of a 56-byte input (20-byte
+  domain string, 4-byte page index, 32-byte leaf hash) per page, at push and
+  again when fetch rebuilds the root.
 - **Hydration** -- reads commit headers and checks visible cached pages and downloaded frames. Full commit reconstruction is reserved for audit and callers that request the complete commit.
 
 ### Storage Overhead
@@ -281,9 +325,11 @@ This flag is appropriate for:
 
 ### Lazy Loading and CommitHash Verification
 
-Fetch verifies the index and its binding to the supplied commit hash before
-individual pages are available. A lazy read checks the requested page.
-Hydration extends this check to all pages visible in the snapshot.
+Fetch verifies the index and its binding to the supplied commit hash,
+including which page index each leaf hash belongs to, before individual pages
+are available. It cannot check that the leaf hashes match page bytes. A lazy
+read checks the requested page. Hydration extends this check to all pages
+visible in the snapshot.
 
 ### TOFU Gap for Fresh Clients
 

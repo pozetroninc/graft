@@ -605,3 +605,138 @@ fn cached_read_and_hydrate_reject_changed_page_bytes() {
         Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
     ));
 }
+
+fn push_pages(runtime: &Runtime, volume: &Volume, pages: &[(u32, u8)]) {
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    for (idx, fill) in pages {
+        writer
+            .write_page(PageIdx::try_new(*idx).unwrap(), Page::test_filled(*fill))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    runtime.volume_push(volume.vid.clone()).unwrap();
+}
+
+/// Moves the single leaf of LSN 2 to page `to`, keeping its leaf hash value
+/// and commit hash.
+fn relabel_second_commit(fixture: &Fixture, writer: &Runtime, to: u32) -> Commit {
+    use graft::core::{commit::SegmentIdx, pageset::PageSet};
+    let genuine = writer
+        .get_commit(&fixture.log, LSN::FIRST.next())
+        .unwrap()
+        .unwrap();
+    let (_, leaf) = genuine.leaf_hashes.iter().next().unwrap();
+    let to = PageIdx::try_new(to).unwrap();
+    let seg = genuine.segment_idx().unwrap();
+    let relabelled = genuine
+        .clone()
+        .with_segment_idx(Some(
+            SegmentIdx::new(seg.sid().clone(), PageSet::from_range(to..=to))
+                .with_frames(seg.frames.clone()),
+        ))
+        .with_leaf_hashes(LeafHashIndex::new(&[(to, leaf)]));
+    assert_eq!(relabelled.commit_hash, genuine.commit_hash);
+    assert_ne!(relabelled, genuine);
+    relabelled
+}
+
+/// Pulls into a fresh strict reader, returning the error and checking that no
+/// commit was stored.
+fn pull_rejected(fixture: &Fixture, lsns: u64) -> LogicalErr {
+    let (reader, volume) = fixture.peer(true);
+    let err = match reader.volume_pull(volume.vid) {
+        Err(GraftErr::Logical(err)) => err,
+        other => panic!("expected the pull to be rejected, got {other:?}"),
+    };
+    for lsn in 1..=lsns {
+        let lsn = LSN::new(lsn);
+        assert!(reader.get_commit(&fixture.log, lsn).unwrap().is_none());
+    }
+    err
+}
+
+#[test]
+fn relabel_beyond_page_count_rejected_at_pull() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11)]);
+    push_pages(&writer, &volume, &[(1, 0x22)]);
+    // Page 2 is beyond the page count of 1, so it is never read.
+    fixture.replace(&relabel_second_commit(&fixture, &writer, 2));
+    let err = pull_rejected(&fixture, 2);
+    assert!(
+        matches!(err, LogicalErr::InvalidMerkleCommit { ref commit } if commit.lsn() == LSN::FIRST.next()),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn relabel_to_shadowed_index_rejected_at_pull() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    push_pages(&writer, &volume, &[(1, 0x31)]);
+    // Page 1 is overwritten by LSN 3, so the relabelled leaf is never read.
+    fixture.replace(&relabel_second_commit(&fixture, &writer, 1));
+    let err = pull_rejected(&fixture, 3);
+    assert!(
+        matches!(err, LogicalErr::CommitHashMismatch { lsn, .. } if lsn == LSN::FIRST.next()),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn relabel_to_visible_index_rejected_at_pull() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    fixture.replace(&relabel_second_commit(&fixture, &writer, 1));
+    let err = pull_rejected(&fixture, 2);
+    assert!(
+        matches!(err, LogicalErr::CommitHashMismatch { lsn, .. } if lsn == LSN::FIRST.next()),
+        "{err:?}"
+    );
+}
+
+/// A commit hashed with the earlier construction (Merkle root over the raw
+/// leaf hashes, without page-index binding) no longer verifies.
+#[test]
+fn raw_leaf_root_commit_hash_rejected_at_fetch() {
+    use graft::core::commit_hash::{Blake3Algorithm, CommitHash, CommitMetadata};
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12), (3, 0x13)]);
+    let genuine = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let leaves: Vec<[u8; 32]> = genuine.leaf_hashes.iter().map(|(_, leaf)| leaf).collect();
+    let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&leaves)
+        .root()
+        .unwrap();
+    let metadata = CommitMetadata::new(
+        fixture.log.clone(),
+        LSN::FIRST,
+        genuine.page_count,
+        PageCount::new(leaves.len() as u32),
+    );
+    let mut bytes: [u8; 32] = blake3::hash(&[metadata.as_bytes(), &root].concat()).into();
+    bytes[0] = b'C';
+    let old = CommitHash::try_from(bytes).unwrap();
+    assert_ne!(genuine.commit_hash.as_ref(), Some(&old));
+    fixture.replace(&genuine.with_commit_hash(Some(old)));
+
+    let (reader, _) = fixture.peer(false);
+    assert!(matches!(
+        reader.fetch_log(fixture.log.clone(), None, None),
+        Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+    ));
+    assert!(
+        reader
+            .get_commit(&fixture.log, LSN::FIRST)
+            .unwrap()
+            .is_none()
+    );
+}

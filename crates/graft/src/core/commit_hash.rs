@@ -57,6 +57,23 @@ pub fn compute_leaf_hash(pageidx: PageIdx, page: &Page) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Domain separator for the Merkle tree leaf nodes of a commit hash.
+const MERKLE_NODE_DOMAIN: &[u8] = b"graft.merkle.node.v1";
+
+/// Computes the Merkle tree node for a page from its leaf hash.
+///
+/// The node binds the leaf hash to its page index, so the commit hash commits
+/// to which page each leaf belongs to and not only to the leaf values. The
+/// `LeafHashIndex` stores the inner `leaf_hash`; this wrapping is applied
+/// whenever a Merkle root is built or verified.
+pub(crate) fn compute_merkle_node(pageidx: PageIdx, leaf_hash: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MERKLE_NODE_DOMAIN);
+    hasher.update(&pageidx.to_u32().to_be_bytes());
+    hasher.update(leaf_hash);
+    *hasher.finalize().as_bytes()
+}
+
 /// Errors that can occur when generating or deserializing a Merkle inclusion proof.
 #[derive(Error, Debug)]
 pub enum MerkleProofError {
@@ -218,11 +235,12 @@ impl CommitMetadata {
     }
 }
 
-/// Builder for computing commit hashes using a Merkle tree of BLAKE3 leaf hashes.
+/// Builder for computing commit hashes using a Merkle tree of BLAKE3 hashes.
 ///
 /// The hash incorporates the Log ID, LSN, page count, and page data
 /// to ensure uniqueness and integrity verification. Each page becomes
-/// a leaf in the Merkle tree, enabling per-page inclusion proofs.
+/// a leaf in the Merkle tree (see `compute_merkle_node`), enabling per-page
+/// inclusion proofs.
 pub struct CommitHashBuilder {
     metadata_bytes: Vec<u8>,
     leaves: Vec<[u8; 32]>,
@@ -274,7 +292,13 @@ impl CommitHashBuilder {
         Vec<PageIdx>,
         Vec<u8>,
     ) {
-        let tree = MerkleTree::<Blake3Algorithm>::from_leaves(&self.leaves);
+        let nodes: Vec<[u8; 32]> = self
+            .leaf_page_indices
+            .iter()
+            .zip(&self.leaves)
+            .map(|(pageidx, leaf)| compute_merkle_node(*pageidx, leaf))
+            .collect();
+        let tree = MerkleTree::<Blake3Algorithm>::from_leaves(&nodes);
 
         let merkle_root: [u8; 32] = if self.leaves.is_empty() {
             blake3::hash(b"EMPTY_MERKLE").into()
@@ -416,18 +440,16 @@ impl MerkleInclusionProof {
             return false;
         }
 
-        // Reconstruct leaf hashes ordered by the proof's leaf_page_indices (which are
+        // Reconstruct tree nodes ordered by the proof's leaf_page_indices (which are
         // sorted by position). Match page entries by PageIdx for deterministic ordering.
-        let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(self.leaf_page_indices.len());
+        let mut nodes: Vec<[u8; 32]> = Vec::with_capacity(self.leaf_page_indices.len());
         for expected_pidx in &self.leaf_page_indices {
             let Some((_pidx, page)) = page_entries.iter().find(|(pidx, _)| pidx == expected_pidx)
             else {
                 return false;
             };
-            let mut leaf_hasher = blake3::Hasher::new();
-            leaf_hasher.update(&expected_pidx.to_u32().to_be_bytes());
-            leaf_hasher.update(page.as_ref());
-            leaf_hashes.push(*leaf_hasher.finalize().as_bytes());
+            let leaf = compute_leaf_hash(*expected_pidx, page);
+            nodes.push(compute_merkle_node(*expected_pidx, &leaf));
         }
 
         // Deserialize the proof
@@ -439,8 +461,7 @@ impl MerkleInclusionProof {
         };
 
         // Compute the root from the proof
-        let computed_root = match proof.root(&self.leaf_positions, &leaf_hashes, self.total_leaves)
-        {
+        let computed_root = match proof.root(&self.leaf_positions, &nodes, self.total_leaves) {
             Ok(root) => root,
             Err(_) => return false,
         };
@@ -597,7 +618,7 @@ mod tests {
                 lsn: lsn!(42),
                 page_count: PageCount::new(1),
                 pages: vec![(pageidx!(1), Page::test_filled(0xAA))],
-                expected_hash: "5XZNaGb3NvnQbzY4pnqKT64aJq9XiY3whDWGjCj3KLNt",
+                expected_hash: "5X6K5QFnKe6YpjDfv72RxnqPFVxbcYPFXHcTb4BoZxbJ",
             },
             TestCase {
                 name: "multiple_pages",
@@ -608,7 +629,7 @@ mod tests {
                     (pageidx!(1), Page::test_filled(0x11)),
                     (pageidx!(2), Page::test_filled(0x22)),
                 ],
-                expected_hash: "5ZGDFuqfYg5tEdN8giQVf8m9eppf8yPmAgwhhf9WdFxF",
+                expected_hash: "5Z6q5epmz4Bh5GZqgzsfmrZCYaKmsDYiyKX6hoimEYM1",
             },
         ];
 
@@ -876,5 +897,115 @@ mod tests {
             !proof.verify(&hash, &metadata, &[(pageidx!(1), &wrong_page)]),
             "proof should NOT verify with wrong page data"
         );
+    }
+
+    fn node_root(leaves: &[(PageIdx, [u8; 32])]) -> [u8; 32] {
+        let nodes: Vec<[u8; 32]> = leaves
+            .iter()
+            .map(|(pageidx, leaf)| compute_merkle_node(*pageidx, leaf))
+            .collect();
+        MerkleTree::<Blake3Algorithm>::from_leaves(&nodes)
+            .root()
+            .unwrap()
+    }
+
+    #[test]
+    fn merkle_node_preimage_and_determinism() {
+        let leaf = [0x5A; 32];
+        let mut preimage = b"graft.merkle.node.v1".to_vec();
+        preimage.extend_from_slice(&7u32.to_be_bytes());
+        preimage.extend_from_slice(&leaf);
+        let expected: [u8; 32] = blake3::hash(&preimage).into();
+        assert_eq!(compute_merkle_node(pageidx!(7), &leaf), expected);
+        assert_eq!(
+            compute_merkle_node(pageidx!(7), &leaf),
+            compute_merkle_node(pageidx!(7), &leaf)
+        );
+        assert_ne!(
+            compute_merkle_node(pageidx!(7), &leaf),
+            compute_merkle_node(pageidx!(8), &leaf)
+        );
+    }
+
+    #[test]
+    fn commit_hash_wraps_each_leaf_with_its_pageidx() {
+        let log = LogId::random();
+        let (p1, p2) = (Page::test_filled(0x11), Page::test_filled(0x22));
+        let count = PageCount::new(2);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(3), count, count);
+        builder.write_page(pageidx!(1), &p1);
+        builder.write_page(pageidx!(2), &p2);
+        let (hash, leaves) = builder.build_with_leaf_hashes();
+
+        // The leaf index keeps the inner leaf hashes.
+        let l1 = compute_leaf_hash(pageidx!(1), &p1);
+        let l2 = compute_leaf_hash(pageidx!(2), &p2);
+        assert_eq!(
+            leaves.iter().collect::<Vec<_>>(),
+            [(pageidx!(1), l1), (pageidx!(2), l2)]
+        );
+
+        // Rebuild the hash from first principles.
+        // Nodes are built from raw preimages, so this pins the construction
+        // independently of `compute_merkle_node`.
+        let node = |idx: u32, leaf: &[u8; 32]| -> [u8; 32] {
+            let mut preimage = b"graft.merkle.node.v1".to_vec();
+            preimage.extend_from_slice(&idx.to_be_bytes());
+            preimage.extend_from_slice(leaf);
+            blake3::hash(&preimage).into()
+        };
+        let (n1, n2) = (node(1, &l1), node(2, &l2));
+        let root: [u8; 32] = blake3::hash(&[n1, n2].concat()).into();
+        let metadata = CommitMetadata::new(log, lsn!(3), count, count);
+        let mut bytes: [u8; 32] = blake3::hash(&[metadata.as_bytes(), &root].concat()).into();
+        bytes[0] = b'C';
+        assert_eq!(hash, CommitHash::try_from(bytes).unwrap());
+    }
+
+    #[test]
+    fn relabelling_leaves_changes_the_root() {
+        let (a, b) = ([0xAA; 32], [0xBB; 32]);
+        let genuine = node_root(&[(pageidx!(1), a), (pageidx!(2), b)]);
+        // Same leaf values in the same tree positions, page indexes swapped.
+        assert_ne!(genuine, node_root(&[(pageidx!(2), a), (pageidx!(1), b)]));
+        // Same leaf values, one leaf moved to another page index.
+        assert_ne!(genuine, node_root(&[(pageidx!(1), a), (pageidx!(3), b)]));
+        // The raw-leaf tree cannot tell these apart.
+        let raw = MerkleTree::<Blake3Algorithm>::from_leaves(&[a, b])
+            .root()
+            .unwrap();
+        assert_ne!(genuine, raw);
+    }
+
+    #[test]
+    fn merkle_proof_roundtrip_rejects_tampering_and_relabel() {
+        let log = LogId::random();
+        let lsn = lsn!(9);
+        let count = PageCount::new(3);
+        let pages: Vec<(PageIdx, Page)> = (1..=3)
+            .map(|i| (PageIdx::try_new(i).unwrap(), Page::test_filled(i as u8)))
+            .collect();
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, count, count);
+        for (idx, page) in &pages {
+            builder.write_page(*idx, page);
+        }
+        let (hash, tree) = builder.build_with_tree();
+        let metadata = CommitMetadata::new(log, lsn, count, count);
+        let page2 = &pages[1].1;
+
+        let bytes = tree.proof(&[pageidx!(2)]).unwrap().to_bytes();
+        let proof = MerkleInclusionProof::from_bytes(&bytes).unwrap();
+        assert!(proof.verify(&hash, &metadata, &[(pageidx!(2), page2)]));
+
+        // Tampered page bytes.
+        let tampered = Page::test_filled(0xEE);
+        assert!(!proof.verify(&hash, &metadata, &[(pageidx!(2), &tampered)]));
+
+        // Same position and page bytes, claimed under a different page index.
+        let mut relabelled = bytes;
+        relabelled[12..16].copy_from_slice(&3u32.to_be_bytes());
+        let relabelled = MerkleInclusionProof::from_bytes(&relabelled).unwrap();
+        assert!(!relabelled.verify(&hash, &metadata, &[(pageidx!(3), page2)]));
+        assert!(!proof.verify(&hash, &metadata, &[(pageidx!(3), page2)]));
     }
 }

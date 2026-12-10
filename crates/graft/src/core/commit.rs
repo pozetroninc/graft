@@ -11,6 +11,7 @@ use crate::core::{
     LogId, PageCount, PageIdx, SegmentId,
     commit_hash::{
         Blake3Algorithm, CommitHash, CommitHashBuilder, CommitMetadata, compute_leaf_hash,
+        compute_merkle_node,
     },
     logref::LogRef,
     lsn::LSN,
@@ -286,14 +287,22 @@ impl Commit {
         if count.to_usize() != self.leaf_hashes.len() {
             return Err(invalid());
         }
-        let mut hashes = Vec::with_capacity(self.leaf_hashes.len());
+        // A push never includes pages beyond the commit's own page count.
+        if segment
+            .pageset
+            .last()
+            .is_some_and(|last| !self.page_count.contains(last))
+        {
+            return Err(invalid());
+        }
+        let mut nodes = Vec::with_capacity(self.leaf_hashes.len());
         for (pageidx, (leaf_idx, hash)) in segment.pageset.iter().zip(self.leaf_hashes.iter()) {
             if pageidx != leaf_idx {
                 return Err(invalid());
             }
-            hashes.push(hash);
+            nodes.push(compute_merkle_node(pageidx, &hash));
         }
-        let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&hashes)
+        let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&nodes)
             .root()
             .ok_or_else(invalid)?;
         let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
