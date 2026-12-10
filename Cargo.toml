@@ -31,6 +31,7 @@ fjall = { version = "3.0.0-rc.6", features = ["bytes_1", "lz4"] }
 foldhash = "0.2.0"
 futures = "0.3.31"
 hashbrown = "0.16.0"
+http = "1"
 indoc = "2.0.7"
 itertools = "0.14.0"
 parking_lot = "0.12.5"

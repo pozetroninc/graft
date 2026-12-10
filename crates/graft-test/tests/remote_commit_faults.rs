@@ -139,3 +139,46 @@ fn test_crash_after_commit_recovery() {
     // final validate should be ok
     bank_validate(&mut env).unwrap();
 }
+
+#[test]
+fn retry_after_segment_upload_uses_fresh_segment() {
+    use graft::{core::lsn::LSN, remote::RemoteConfig};
+    use std::{fs, sync::Arc};
+    graft_test::ensure_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let remote = RemoteConfig::Fs {
+        root: dir.path().to_str().unwrap().to_owned(),
+    }
+    .build()
+    .unwrap();
+    let runtime = GraftTestRuntime::with_remote(Arc::new(remote));
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(8))
+        .unwrap();
+    writer.commit().unwrap();
+
+    precept::fault::get_fault_by_name("RemoteCommit: before commit")
+        .unwrap()
+        .set_pending(1);
+    assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
+    let segments = dir.path().join("segments");
+    let orphans: Vec<_> = fs::read_dir(&segments)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(orphans.len(), 1);
+    let bytes = fs::read(&orphans[0]).unwrap();
+    assert!(!bytes.is_empty());
+
+    runtime.volume_push(volume.vid).unwrap();
+    let commit = runtime
+        .get_commit(&volume.remote, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let live = segments.join(commit.segment_id().unwrap().serialize());
+    assert_ne!(live, orphans[0]);
+    assert_eq!(fs::read(live).unwrap(), bytes);
+    assert_eq!(fs::read(&orphans[0]).unwrap(), bytes);
+}

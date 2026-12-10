@@ -232,6 +232,13 @@ impl Commit {
         self.leaf_hashes_required || !self.leaf_hashes.is_empty()
     }
 
+    // Earlier writers emitted an empty segment for a page-count-only commit.
+    pub(crate) fn nonempty_segment(&self) -> Option<&SegmentIdx> {
+        self.segment_idx
+            .as_ref()
+            .filter(|idx| !idx.pageset.is_empty())
+    }
+
     /// A page-count-only commit binds its metadata to the empty Merkle tree.
     pub(crate) fn check_required_leaf_hashes(
         &self,
@@ -247,7 +254,7 @@ impl Commit {
             // Legacy commits may use a different hash scheme.
             return Ok(());
         };
-        if self.segment_idx.is_some() {
+        if self.nonempty_segment().is_some() {
             return Err(LogicalErr::MissingLeafHashes {
                 log: self.log.clone(),
                 lsn: self.lsn,
@@ -265,7 +272,7 @@ impl Commit {
             return self.check_required_leaf_hashes(min_lsn);
         }
         let invalid = || LogicalErr::InvalidMerkleCommit { commit: self.logref() };
-        let segment = self.segment_idx.as_ref().ok_or_else(invalid)?;
+        let segment = self.nonempty_segment().ok_or_else(invalid)?;
         let count = segment.page_count();
         if count.to_usize() != self.leaf_hashes.len() {
             return Err(invalid());

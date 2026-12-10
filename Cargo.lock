@@ -1014,6 +1014,7 @@ dependencies = [
  "foldhash 0.2.0",
  "futures",
  "hashbrown 0.16.1",
+ "http",
  "itertools 0.14.0",
  "opendal",
  "parking_lot",

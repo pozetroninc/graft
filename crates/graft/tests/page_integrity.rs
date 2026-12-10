@@ -466,3 +466,80 @@ fn strict_hydration_checks_previously_cached_empty_commit() {
         Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
     ));
 }
+
+#[test]
+fn fetch_pull_and_hydrate_old_empty_segment() {
+    use graft::core::{commit::SegmentIdx, pageset::PageSet};
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 42);
+    let count = PageCount::new(2);
+    let mut tx = writer.volume_writer(volume.vid.clone()).unwrap();
+    tx.soft_truncate(count).unwrap();
+    tx.commit().unwrap();
+    writer.volume_push(volume.vid).unwrap();
+
+    let lsn = LSN::FIRST.next();
+    let mut old = writer.get_commit(&fixture.log, lsn).unwrap().unwrap();
+    assert!(old.segment_idx.is_none() && old.leaf_hashes.is_empty() && old.leaf_hashes_required);
+    let sid = SegmentId::random();
+    fixture
+        .tokio
+        .block_on(fixture.remote.put_segment(&sid, []))
+        .unwrap();
+    old.segment_idx = Some(SegmentIdx::new(sid, PageSet::EMPTY));
+    fixture.replace(&old);
+
+    for strict in [false, true] {
+        let (reader, volume) = fixture.peer(strict);
+        reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+        assert_eq!(
+            reader.get_commit(&fixture.log, lsn).unwrap().as_ref(),
+            Some(&old)
+        );
+        reader.volume_pull(volume.vid.clone()).unwrap();
+        let snapshot = reader.volume_snapshot(&volume.vid).unwrap();
+        assert_eq!(snapshot.page_count, count);
+        reader.snapshot_hydrate(snapshot.clone()).unwrap();
+        reader.verify_snapshot_commit_hashes(&snapshot).unwrap();
+    }
+
+    // The earlier page-bearing commit still establishes a boundary when the
+    // empty-segment commit omits the flag.
+    let wrong_hash = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap()
+        .commit_hash;
+    fixture.replace(
+        &old.with_leaf_hashes_required(false)
+            .with_commit_hash(wrong_hash),
+    );
+    let (reader, _) = fixture.peer(false);
+    assert!(matches!(
+        reader.fetch_log(fixture.log, None, None),
+        Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+    ));
+}
+
+#[test]
+fn strict_snapshot_verification_checks_cached_empty_segment() {
+    use graft::core::{commit::SegmentIdx, pageset::PageSet};
+
+    let fixture = Fixture::new();
+    let legacy = Commit::new(fixture.log.clone(), LSN::FIRST, PageCount::ZERO)
+        .with_segment_idx(Some(SegmentIdx::new(SegmentId::random(), PageSet::EMPTY)));
+    fixture.replace(&legacy);
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let permissive = fixture.runtime(storage.clone(), false);
+    let volume = permissive
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    permissive.volume_pull(volume.vid.clone()).unwrap();
+    let snapshot = permissive.volume_snapshot(&volume.vid).unwrap();
+    let strict = fixture.runtime(storage, true);
+    assert!(matches!(
+        strict.verify_snapshot_commit_hashes(&snapshot),
+        Err(GraftErr::Logical(LogicalErr::InvalidMerkleCommit { .. }))
+    ));
+}

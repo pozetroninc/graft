@@ -12,7 +12,7 @@ use opendal::{
     layers::{HttpClientLayer, RetryLayer},
     options::{ReadOptions, WriteOptions},
     raw::HttpClient,
-    services::{Fs, Memory, S3},
+    services::{Fs, Memory, S3, S3_SCHEME},
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,6 +20,7 @@ use thiserror::Error;
 pub mod segment;
 
 const REMOTE_CONCURRENCY: usize = 5;
+const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -57,6 +58,13 @@ pub enum RemoteErr {
     InvalidSegment {
         sid: SegmentId,
         source: std::io::Error,
+    },
+
+    #[error("Segment {sid} is {size} bytes, exceeding the S3 single-PUT limit of {limit} bytes")]
+    SegmentTooLarge {
+        sid: SegmentId,
+        size: u64,
+        limit: u64,
     },
 
     #[error("Failed to decode file: {0}")]
@@ -227,7 +235,7 @@ impl Remote {
         Ok(())
     }
 
-    /// Uploads a segment to this Remote
+    /// Creates a segment. An existing ID causes a precondition failure.
     #[tracing::instrument(
         level = "debug",
         err(level = "debug"),
@@ -240,9 +248,29 @@ impl Remote {
         chunks: I,
     ) -> Result<()> {
         let path = RemotePath::Segment(sid).build();
+        if self.store.info().scheme() == S3_SCHEME {
+            // OpenDAL 06f088d omits If-None-Match on multipart completion.
+            // One non-contiguous Buffer, with no explicit chunk size, is
+            // delivered to the S3 writer as one write and closed with PutObject.
+            let parts: Vec<Bytes> = chunks.into_iter().collect();
+            let size = parts
+                .iter()
+                .fold(0u64, |n, part| n.saturating_add(part.len() as u64));
+            let limit = S3_SINGLE_PUT_LIMIT.min(usize::MAX as u64);
+            if size > limit {
+                return Err(RemoteErr::SegmentTooLarge { sid: sid.clone(), size, limit });
+            }
+            tracing::Span::current().record("size", size);
+            self.store
+                .write_with(&path, opendal::Buffer::from(parts))
+                .if_not_exists(true)
+                .await?;
+            return Ok(());
+        }
         let mut w = self
             .store
             .writer_with(&path)
+            .if_not_exists(true)
             .concurrent(REMOTE_CONCURRENCY)
             .await?;
         let mut size = 0;
@@ -359,6 +387,85 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opendal::{
+        Buffer,
+        raw::{HttpBody, HttpFetch},
+    };
+    use std::sync::Arc;
+
+    fn s3_with_transport(transport: impl HttpFetch) -> Remote {
+        let service = S3::default()
+            .bucket("segments-test")
+            .region("us-east-1")
+            .allow_anonymous();
+        let store = Operator::new(service)
+            .unwrap()
+            .layer(HttpClientLayer::new(HttpClient::with(transport)))
+            .finish();
+        Remote { store }
+    }
+
+    #[test]
+    fn pushed_commit_equals_fetched_wire_value() {
+        use crate::{
+            core::{PageCount, PageIdx, page::Page},
+            local::fjall_storage::FjallStorage,
+            rt::runtime::Runtime,
+            volume_writer::VolumeWrite,
+        };
+
+        struct FetchDuringPush(Arc<FjallStorage>);
+        impl HttpFetch for FetchDuringPush {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::PUT);
+                if !req.uri().path().contains("/segments/") {
+                    assert!(req.uri().path().contains("/commits/"));
+                    // Publish the actual put_commit wire bytes locally before
+                    // remote_commit_success compares them to the in-memory commit.
+                    let commit = Commit::decode(req.into_body()).unwrap();
+                    let log = commit.log.clone();
+                    self.0
+                        .read_write()
+                        .store_fetched_commits(&log, vec![commit], None)
+                        .unwrap();
+                }
+                Ok(http::Response::new(HttpBody::new(stream::empty(), Some(0))))
+            }
+        }
+
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let remote = s3_with_transport(FetchDuringPush(storage.clone()));
+        let runtime = Runtime::new(
+            tokio.handle().clone(),
+            Arc::new(remote),
+            storage,
+            None,
+            false,
+        );
+        let volume = runtime.volume_open(None, None, None).unwrap();
+        for lsn in [LSN::FIRST, LSN::FIRST.next()] {
+            let with_pages = lsn == LSN::FIRST;
+            let mut tx = runtime.volume_writer(volume.vid.clone()).unwrap();
+            if with_pages {
+                tx.write_page(PageIdx::FIRST, Page::test_filled(7)).unwrap();
+            } else {
+                tx.soft_truncate(PageCount::new(2)).unwrap();
+            }
+            tx.commit().unwrap();
+            runtime.volume_push(volume.vid.clone()).unwrap();
+            let stored = runtime.get_commit(&volume.remote, lsn).unwrap().unwrap();
+            assert_eq!(stored.segment_idx.is_some(), with_pages);
+            assert_eq!(stored.leaf_hashes.is_empty(), !with_pages);
+            assert_eq!(stored.is_checkpoint(), with_pages);
+        }
+    }
 
     #[tokio::test]
     async fn get_commit_checks_requested_identity() {
@@ -378,5 +485,81 @@ mod tests {
                 Err(RemoteErr::CommitIdentityMismatch { expected, actual })
                 if expected == LogRef::new(log, lsn) && actual == commit.logref()));
         }
+    }
+
+    async fn check_segment_collision(remote: Remote) {
+        let sid = SegmentId::random();
+        remote
+            .put_segment(
+                &sid,
+                [Bytes::from_static(b"abc"), Bytes::from_static(b"def")],
+            )
+            .await
+            .unwrap();
+        let second = remote
+            .put_segment(&sid, [Bytes::from_static(b"replace")])
+            .await;
+        assert_eq!(
+            &remote.get_segment_range(&sid, 0..6).await.unwrap()[..],
+            b"abcdef"
+        );
+        assert!(second.unwrap_err().precondition_failed());
+    }
+
+    #[tokio::test]
+    async fn segment_collision_memory() {
+        check_segment_collision(RemoteConfig::Memory.build().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn segment_collision_fs() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig::Fs {
+            root: dir.path().to_str().unwrap().to_owned(),
+        };
+        check_segment_collision(config.build().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn s3_segment_uses_one_conditional_put() {
+        use std::sync::Mutex;
+
+        struct ExpectPut(Arc<Mutex<Vec<u64>>>);
+        impl HttpFetch for ExpectPut {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::PUT);
+                assert!(req.uri().query().is_none());
+                assert_eq!(req.headers()[http::header::IF_NONE_MATCH], "*");
+                let len = req.body().len() as u64;
+                assert_eq!(req.headers()[http::header::CONTENT_LENGTH], len.to_string());
+                self.0.lock().unwrap().push(len);
+                Ok(http::Response::new(HttpBody::new(stream::empty(), Some(0))))
+            }
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let remote = s3_with_transport(ExpectPut(requests.clone()));
+        let chunk = Bytes::from(vec![1; 5 * 1024 * 1024]);
+        remote.put_segment(&SegmentId::random(), []).await.unwrap();
+        remote
+            .put_segment(&SegmentId::random(), [chunk.clone(), chunk.clone()])
+            .await
+            .unwrap();
+        let limit = S3_SINGLE_PUT_LIMIT.min(usize::MAX as u64);
+        // Reuse the same Bytes allocation to exercise the exact limit without
+        // allocating a multi-gigabyte payload. The mock never flattens it.
+        let at_limit = std::iter::repeat_n(chunk.clone(), (limit / chunk.len() as u64) as usize)
+            .chain([chunk.slice(..(limit % chunk.len() as u64) as usize)]);
+        remote
+            .put_segment(&SegmentId::random(), at_limit.clone())
+            .await
+            .unwrap();
+        let sid = SegmentId::random();
+        let too_large = at_limit.chain([Bytes::from_static(b"x")]);
+        assert!(matches!(remote.put_segment(&sid, too_large).await,
+            Err(RemoteErr::SegmentTooLarge { sid: actual, size, .. }) if actual == sid && size == limit + 1));
+        assert_eq!(*requests.lock().unwrap(), [0, 10 * 1024 * 1024, limit]);
     }
 }

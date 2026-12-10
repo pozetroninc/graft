@@ -320,7 +320,7 @@ impl Runtime {
             .unwrap_or_default();
         for commit in reader.commits(snapshot) {
             let commit = commit?;
-            let Some(idx) = &commit.segment_idx else {
+            let Some(idx) = commit.nonempty_segment() else {
                 // Local forks can assign a new log/LSN to a page-count-only commit.
                 if snapshot.is_local_log(&commit.log) && commit.leaf_hashes.is_empty() {
                     continue;
