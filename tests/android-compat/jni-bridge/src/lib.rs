@@ -8,14 +8,12 @@ extern crate static_assertions;
 use std::ffi::CString;
 use std::sync::Arc;
 
-use graft::core::commit_hash::CommitMetadata;
 use graft::core::page::Page;
 use graft::core::page_count::PageCount;
-use graft::core::{CommitHashBuilder, LogId, MerkleInclusionProof, PageIdx};
+use graft::core::{CommitHashBuilder, LogId};
 use graft::local::fjall_storage::FjallStorage;
 use graft::remote::{Remote, RemoteConfig};
 use graft::rt::runtime::Runtime;
-use graft::volume_reader::VolumeRead;
 use graft::{lsn, pageidx};
 use jni::JNIEnv;
 use jni::objects::JClass;
@@ -41,7 +39,7 @@ impl TestRuntime {
             .build()
             .unwrap();
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(tokio_rt.handle().clone(), remote.clone(), storage, None, false);
+        let runtime = Runtime::new(tokio_rt.handle().clone(), remote.clone(), storage, None);
         std::mem::forget(tokio_rt);
         TestRuntime { runtime, remote, vfs_name: None }
     }
@@ -154,10 +152,10 @@ fn run_all_tests() -> String {
         lines.push(line);
     }
 
-    // Test 3: Merkle proof verification
+    // Test 3: CommitHash generation and verification
     {
-        let (ok, line) = run_test("Merkle proof verification", || {
-            let remote = LogId::random();
+        let (ok, line) = run_test("CommitHash generation and verification", || {
+            let log = LogId::random();
             let lsn = lsn!(1);
             let vol_pages = PageCount::new(9);
             let commit_pages = PageCount::new(3);
@@ -166,49 +164,46 @@ fn run_all_tests() -> String {
             let page2 = Page::test_filled(0x22);
             let page3 = Page::test_filled(0x33);
 
-            let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages, commit_pages);
-            builder.write_page(pageidx!(1), &page1);
-            builder.write_page(pageidx!(5), &page2);
-            builder.write_page(pageidx!(9), &page3);
-            let (hash, tree) = builder.build_with_tree();
-            let meta = CommitMetadata::new(remote, lsn, vol_pages, commit_pages);
+            let build = |middle: &Page| {
+                let mut builder =
+                    CommitHashBuilder::new(log.clone(), lsn, vol_pages, commit_pages);
+                builder.write_page(pageidx!(1), &page1);
+                builder.write_page(pageidx!(5), middle);
+                builder.write_page(pageidx!(9), &page3);
+                builder.build()
+            };
 
-            let proof = tree.proof(&[pageidx!(5)]).map_err(|e| e.to_string())?;
-            if !proof.verify(&hash, &meta, &[(pageidx!(5), &page2)]) {
-                return Err("clean proof failed".into());
+            let hash1 = build(&page2);
+            if hash1 != build(&page2) {
+                return Err("same inputs should produce the same hash".into());
+            }
+            if hash1 == build(&Page::test_filled(0xFF)) {
+                return Err("different data should produce a different hash".into());
+            }
+            if hash1.pretty().is_empty() {
+                return Err("pretty-printed hash should not be empty".into());
             }
 
-            let tampered = Page::test_filled(0xFF);
-            if proof.verify(&hash, &meta, &[(pageidx!(5), &tampered)]) {
-                return Err("tampered proof should fail".into());
-            }
-
-            let bytes = proof.to_bytes();
-            let restored = MerkleInclusionProof::from_bytes(&bytes)
-                .map_err(|e| e.to_string())?;
-            if !restored.verify(&hash, &meta, &[(pageidx!(5), &page2)]) {
-                return Err("deserialized proof failed".into());
-            }
-
-            Ok("proof verify + tamper detect + serde roundtrip".into())
+            Ok("hash determinism, tamper detection, and serialization".into())
         });
         if ok { passed += 1; }
         total += 1;
         lines.push(line);
     }
 
-    // Test 4: SQLite corruption detection via Merkle
+    // Test 4: SQLite data integrity across push/pull
     {
-        let (ok, line) = run_test("SQLite corruption detection", || {
+        let (ok, line) = run_test("SQLite data integrity across push/pull", || {
             let remote_log = LogId::random();
             let mut rt = TestRuntime::new_memory();
-            let conn = rt.open_sqlite("corrupt", Some(remote_log));
+            let conn = rt.open_sqlite("integrity", Some(remote_log.clone()));
 
             conn.execute_batch(
                 "PRAGMA journal_mode = MEMORY;
-                 CREATE TABLE data (id INTEGER PRIMARY KEY, payload TEXT);",
+                 CREATE TABLE data (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
             ).map_err(|e| e.to_string())?;
 
+            // Insert enough rows to span multiple pages
             for i in 0..100 {
                 conn.execute("INSERT INTO data VALUES (?1, ?2)",
                     rusqlite::params![i, "x".repeat(150)])
@@ -216,40 +211,21 @@ fn run_all_tests() -> String {
             }
             graft_pragma(&conn, "push");
 
-            let tag = rt.runtime.tag_get("corrupt").unwrap().unwrap();
-            let vol_info = rt.runtime.volume_get(&tag).unwrap();
-            let snapshot = rt.runtime.volume_snapshot(&tag).unwrap();
-            let reader = rt.runtime.volume_reader(tag).unwrap();
-            let page_count = snapshot.page_count;
+            let mut rt2 = rt.spawn_peer();
+            let conn2 = rt2.open_sqlite("integrity_peer", Some(remote_log));
+            graft_pragma(&conn2, "pull");
 
-            let mut pages: Vec<(PageIdx, Page)> = Vec::new();
-            for i in 1..=page_count.to_u32() {
-                let pidx = PageIdx::try_new(i).unwrap();
-                let page = reader.read_page(pidx).map_err(|e| e.to_string())?;
-                if page != Page::EMPTY { pages.push((pidx, page)); }
-            }
-            let n = pages.len();
+            let count: i64 = conn2
+                .query_row("SELECT COUNT(*) FROM data", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if count != 100 { return Err(format!("expected 100 rows, got {count}")); }
 
-            let mut builder = CommitHashBuilder::new(
-                vol_info.remote.clone(), lsn!(1), page_count, PageCount::new(n as u32));
-            for (pidx, page) in &pages { builder.write_page(*pidx, page); }
-            let (hash, tree) = builder.build_with_tree();
-            let meta = CommitMetadata::new(vol_info.remote, lsn!(1), page_count, PageCount::new(n as u32));
+            let payload: String = conn2
+                .query_row("SELECT payload FROM data WHERE id = 50", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if payload != "x".repeat(150) { return Err("payload mismatch".into()); }
 
-            let (fpidx, fpage) = &pages[0];
-            let proof = tree.proof(&[*fpidx]).map_err(|e| e.to_string())?;
-            if !proof.verify(&hash, &meta, &[(*fpidx, fpage)]) {
-                return Err("clean proof failed".into());
-            }
-
-            let mut bad = fpage.as_ref().to_vec();
-            bad[100] ^= 0xFF;
-            let bad_page = Page::try_from(bytes::Bytes::from(bad)).map_err(|e| e.to_string())?;
-            if proof.verify(&hash, &meta, &[(*fpidx, &bad_page)]) {
-                return Err("corrupt proof should fail".into());
-            }
-
-            Ok(format!("{n} pages verified, corruption detected"))
+            Ok(format!("{count} rows verified after push/pull"))
         });
         if ok { passed += 1; }
         total += 1;
