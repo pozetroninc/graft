@@ -14,6 +14,7 @@ use crate::{
     local::fjall_storage::{
         fjall_typed::{ReadableExt, TypedIter, TypedKeyspace, TypedValIter, WriteBatchExt},
         keys::PageVersion,
+        values::LogIntegrity,
     },
 };
 use bytestring::ByteString;
@@ -64,6 +65,8 @@ struct Keyspaces {
     /// This keyspace is an index tracking which LSNs are checkpoints.
     checkpoints: TypedKeyspace<LogRef, ()>,
 
+    log_integrity: TypedKeyspace<LogId, LogIntegrity>,
+
     /// This keyspace stores commits
     log: TypedKeyspace<LogRef, Commit>,
 
@@ -81,6 +84,7 @@ impl Keyspaces {
             tags: TypedKeyspace::open(db, "tags", Default::default)?,
             volumes: TypedKeyspace::open(db, "volumes", Default::default)?,
             checkpoints: TypedKeyspace::open(db, "checkpoints", Default::default)?,
+            log_integrity: TypedKeyspace::open(db, "log_integrity", Default::default)?,
             log: TypedKeyspace::open(db, "log", Default::default)?,
             page_versions: TypedKeyspace::open(db, "page_versions", Default::default)?,
             pages: TypedKeyspace::open(db, "pages", || {
@@ -281,6 +285,16 @@ impl<'a> ReadGuard<'a> {
         self.snapshot.iter(&self.ks().volumes).values()
     }
 
+    pub(crate) fn with_log_boundary(&self, mut volume: Volume) -> Result<Volume, FjallStorageErr> {
+        if let Some(record) = self
+            .snapshot
+            .get(&self.ks().log_integrity, &volume.remote)?
+        {
+            volume.leaf_hash_min_lsn = record.leaf_hash_min_lsn;
+        }
+        Ok(volume)
+    }
+
     pub fn volume_exists(&self, vid: &VolumeId) -> Result<bool, FjallStorageErr> {
         self.snapshot.contains_key(&self.ks().volumes, vid)
     }
@@ -461,26 +475,44 @@ impl<'a> ReadGuard<'a> {
             .collect()
     }
 
-    /// Find the first (lowest) LSN on a log that has non-empty leaf hashes.
-    /// Used to establish the trust-on-first-use boundary.
-    pub fn first_lsn_with_leaf_hashes(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
-        let low = LogRef::new(log.clone(), LSN::FIRST);
-        let high = LogRef::new(log.clone(), LSN::LAST);
-        // Log stores LSNs in reverse, so high..=low scans from newest to oldest.
-        // We want the lowest LSN with leaf hashes, so scan all and track min.
-        let range = high..=low;
-        let mut min_lsn: Option<LSN> = None;
-        for result in self.snapshot.range(&self.ks().log, range).values() {
-            let commit: Commit = result?;
-            if !commit.leaf_hashes.is_empty() {
-                match min_lsn {
-                    None => min_lsn = Some(commit.lsn),
-                    Some(current) if commit.lsn < current => min_lsn = Some(commit.lsn),
-                    _ => {}
-                }
+    pub(crate) fn log_boundary(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
+        match self.snapshot.get(&self.ks().log_integrity, log)? {
+            Some(record) => Ok(record.leaf_hash_min_lsn),
+            None => self.legacy_log_boundary(log),
+        }
+    }
+
+    // Earlier stores kept the boundary on each volume. Some fetch paths only
+    // wrote commits, even for logs with no associated volume.
+    fn legacy_log_boundary(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
+        let mut boundary = None;
+        for volume in self.iter_volumes() {
+            let volume = volume?;
+            if volume.remote == *log {
+                boundary = boundary.into_iter().chain(volume.leaf_hash_min_lsn).min();
             }
         }
-        Ok(min_lsn)
+        let first = self.first_matching_lsn(log, Commit::establishes_leaf_hash_boundary)?;
+        Ok(boundary.into_iter().chain(first).min())
+    }
+
+    /// Find the first (lowest) LSN on a log that has non-empty leaf hashes.
+    pub fn first_lsn_with_leaf_hashes(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
+        self.first_matching_lsn(log, |commit| !commit.leaf_hashes.is_empty())
+    }
+
+    fn first_matching_lsn(
+        &self,
+        log: &LogId,
+        predicate: impl Fn(&Commit) -> bool,
+    ) -> Result<Option<LSN>, FjallStorageErr> {
+        for commit in self.snapshot.prefix(&self.ks().log, log).values().rev() {
+            let commit = commit?;
+            if predicate(&commit) {
+                return Ok(Some(commit.lsn));
+            }
+        }
+        Ok(None)
     }
 
     pub fn search_page(
@@ -658,19 +690,67 @@ impl<'a> ReadWriteGuard<'a> {
         Ok(out)
     }
 
-    /// Sets the leaf_hash_min_lsn on a Volume if not already set.
-    /// This persists the trust-on-first-use boundary.
+    /// Record a boundary on the volume's remote log, shared by its other volumes.
     pub fn set_leaf_hash_min_lsn(
         &self,
         vid: &VolumeId,
         min_lsn: LSN,
     ) -> Result<(), FjallStorageErr> {
-        let mut volume = self.read.volume(vid)?;
-        if volume.leaf_hash_min_lsn.is_none() {
-            volume.leaf_hash_min_lsn = Some(min_lsn);
-            self.ks().volumes.insert(vid.clone(), volume)?;
+        let log = self.read.volume(vid)?.remote;
+        let mut batch = self.read.storage.batch();
+        self.stage_log_boundary(&mut batch, &log, Some(min_lsn))?;
+        batch.commit()
+    }
+
+    fn stage_log_boundary(
+        &self,
+        batch: &mut WriteBatch<'_>,
+        log: &LogId,
+        observed: Option<LSN>,
+    ) -> Result<Option<LSN>, FjallStorageErr> {
+        let record = self.read.snapshot.get(&self.ks().log_integrity, log)?;
+        let previous = match &record {
+            Some(record) => record.leaf_hash_min_lsn,
+            None => self.read.legacy_log_boundary(log)?,
+        };
+        let boundary = previous.into_iter().chain(observed).min();
+        if record.is_none() || previous != boundary {
+            batch.batch.insert_typed(
+                &self.ks().log_integrity,
+                log.clone(),
+                LogIntegrity { leaf_hash_min_lsn: boundary },
+            );
         }
-        Ok(())
+        Ok(boundary)
+    }
+
+    pub(crate) fn store_fetched_commits(
+        &self,
+        log: &LogId,
+        commits: Vec<Commit>,
+        required_from: Option<LSN>,
+    ) -> Result<(), FjallStorageErr> {
+        let mut batch = self.read.storage.batch();
+        let observed = commits
+            .iter()
+            .filter(|c| c.establishes_leaf_hash_boundary())
+            .map(|c| c.lsn)
+            .min();
+        let boundary = self.stage_log_boundary(&mut batch, log, observed)?;
+        let required_from = boundary.into_iter().chain(required_from).min();
+        for commit in commits {
+            let existing = self.read.get_commit(log, commit.lsn)?;
+            // Checkpoints are marked at creation. There is no production
+            // operation that rewrites an existing commit, even its segment ID.
+            if existing.as_ref().is_some_and(|stored| stored != &commit) {
+                return Err(LogicalErr::StoredCommitMismatch { commit: commit.logref() }.into());
+            }
+            commit.verify_leaf_index(required_from)?;
+            if existing.is_none() {
+                batch.write_commit(commit);
+            }
+        }
+        batch.commit()
     }
 
     /// opens a volume. if any id is missing, it will be randomly
@@ -697,7 +777,7 @@ impl<'a> ReadWriteGuard<'a> {
                 }
                 .into());
             }
-            return Ok(volume);
+            return self.read.with_log_boundary(volume);
         }
 
         // determine the local and remote LogIds
@@ -725,7 +805,7 @@ impl<'a> ReadWriteGuard<'a> {
             "open volume"
         );
 
-        Ok(volume)
+        self.read.with_log_boundary(volume)
     }
 
     /// Attempt to execute a local commit to the specified Volume's local Log.
@@ -846,11 +926,9 @@ impl<'a> ReadWriteGuard<'a> {
             .read
             .snapshot
             .get_owned(&self.ks().log, remote_commit.logref())?
+            && existing_remote != remote_commit
         {
-            assert_eq!(
-                existing_remote.commit_hash, remote_commit.commit_hash,
-                "BUG: remote commit mismatch"
-            );
+            return Err(LogicalErr::StoredCommitMismatch { commit: remote_commit.logref() }.into());
         }
 
         // update the volume with the new sync points and no pending_commit
@@ -861,6 +939,10 @@ impl<'a> ReadWriteGuard<'a> {
         };
 
         let mut batch = self.read.storage.batch();
+        let observed = remote_commit
+            .establishes_leaf_hash_boundary()
+            .then_some(remote_commit.lsn);
+        self.stage_log_boundary(&mut batch, &remote_commit.log, observed)?;
         batch.write_commit(remote_commit);
         batch.write_volume(volume);
         batch.commit()?;
@@ -982,5 +1064,57 @@ impl<'a> ReadWriteGuard<'a> {
         self.ks()
             .volumes
             .insert(volume.vid.clone(), volume.with_sync(Some(new_sync)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsn;
+
+    #[test]
+    fn migrate_old_volume_and_commit_boundaries() -> Result<(), FjallStorageErr> {
+        let dir = tempfile::tempdir()?;
+        let volume_log = LogId::random();
+        let commit_log = LogId::random();
+        let legacy_log = LogId::random();
+        {
+            // Seed the old schema, including a log fetched without a volume.
+            let db = Database::builder(dir.path()).open()?;
+            let volumes = TypedKeyspace::open(&db, "volumes", Default::default)?;
+            for min in [lsn!(5), lsn!(2)] {
+                let mut volume = Volume::new_random();
+                volume.remote = volume_log.clone();
+                volume.leaf_hash_min_lsn = Some(min);
+                volumes.insert(volume.vid.clone(), volume)?;
+            }
+            let log = TypedKeyspace::open(&db, "log", Default::default)?;
+            for (id, flagged) in [(commit_log.clone(), true), (legacy_log.clone(), false)] {
+                let hash = crate::core::CommitHashBuilder::new(
+                    id.clone(),
+                    LSN::FIRST,
+                    PageCount::ZERO,
+                    PageCount::ZERO,
+                )
+                .build();
+                let commit = Commit::new(id, LSN::FIRST, PageCount::ZERO)
+                    .with_commit_hash(Some(hash))
+                    .with_leaf_hashes_required(flagged);
+                log.insert(commit.logref(), commit)?;
+            }
+        }
+        let storage = FjallStorage::open(dir.path())?;
+        for (log, expected) in [
+            (volume_log, Some(lsn!(2))),
+            (commit_log, Some(LSN::FIRST)),
+            (legacy_log, None),
+        ] {
+            storage
+                .read_write()
+                .store_fetched_commits(&log, vec![], None)?;
+            let volume = storage.read_write().volume_open(None, None, Some(log))?;
+            assert_eq!(volume.leaf_hash_min_lsn, expected);
+        }
+        Ok(())
     }
 }

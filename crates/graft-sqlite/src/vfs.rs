@@ -84,6 +84,8 @@ impl ErrCtx {
                 | LogicalErr::MissingLeafHashes { .. }
                 | LogicalErr::MissingLeafHash { .. }
                 | LogicalErr::InvalidMerkleCommit { .. }
+                | LogicalErr::StoredCommitMismatch { .. }
+                | LogicalErr::InvalidCheckpoint { .. }
                 | LogicalErr::CommitHashMismatch { .. }
                 | LogicalErr::PageNotFound { .. } => SQLITE_INTERNAL,
             },

@@ -71,7 +71,7 @@ impl Snapshot {
         }
     }
 
-    fn is_local_log(&self, log: &LogId) -> bool {
+    pub(crate) fn is_local_log(&self, log: &LogId) -> bool {
         self.local_head && self.head().is_some_and(|(head, _)| log == head)
     }
 
@@ -80,12 +80,8 @@ impl Snapshot {
         commit: &Commit,
         required: bool,
     ) -> Result<(), LogicalErr> {
-        if required && commit.leaf_hashes.is_empty() && !self.is_local_log(&commit.log) {
-            return Err(LogicalErr::MissingLeafHashes {
-                log: commit.log.clone(),
-                lsn: commit.lsn,
-                min_lsn: LSN::FIRST,
-            });
+        if !self.is_local_log(&commit.log) {
+            commit.check_required_leaf_hashes(required.then_some(LSN::FIRST))?;
         }
         Ok(())
     }

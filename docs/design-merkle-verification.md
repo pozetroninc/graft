@@ -2,25 +2,17 @@
 
 ## Overview
 
-Graft's Merkle verification system provides end-to-end data integrity for
-pages stored on untrusted remotes. Every page pushed to a remote is bound
-into a per-commit Merkle tree, producing a `CommitHash` that acts as a
-tamper-evident seal over the commit's contents. On the read path, individual
-pages are verified against pre-computed leaf hashes without needing to
-reconstruct the entire tree.
-
-The system answers a simple question: **"Is this page the same data that was
-originally committed?"** It does so with three properties:
+Graft checks that a page read from storage matches the commit that references
+it. The commit carries the leaf hashes and the `CommitHash` against which
+the client checks them. The checks establish three properties:
 
 1. **Per-page verification** -- each page read is checked against its BLAKE3
    leaf hash, catching corruption or substitution at the individual page level.
 2. **Commit binding** -- all leaf hashes roll up into a Merkle root that is
    bound to commit metadata (LogId, LSN, page counts), producing a single
-   `CommitHash`. After hydration, the full `CommitHash` is recomputed and
-   verified.
-3. **Anti-stripping** -- once leaf hashes appear on a log, subsequent commits
-   without them are rejected, preventing a compromised remote from silently
-   downgrading integrity protection.
+   `CommitHash`. The client checks that binding when it fetches the commit.
+3. **Client history** -- a fetch preserves previously stored commits and
+   records when this log began requiring Merkle verification.
 
 ## Threat Model
 
@@ -28,21 +20,22 @@ originally committed?"** It does so with three properties:
 
 - **Storage corruption** -- bit rot, disk errors, or bugs in the storage
   backend are caught by leaf hash mismatches on read.
-- **Remote tampering** -- a compromised or malicious remote cannot substitute,
-  modify, or reorder pages without detection. The `CommitHash` binds page
-  content to commit identity (LogId + LSN + page counts).
-- **Integrity stripping** -- once a client has seen leaf hashes on a log, a
-  remote cannot strip them from future commits. The trust-on-first-use (TOFU)
-  boundary and the `leaf_hashes_required` in-band flag both prevent this.
+- **Mismatched data** -- changing page bytes or their index relative to a
+  stored Merkle commit causes verification to fail.
+- **History replacement and integrity stripping** -- a fetch must match any
+  commit already stored at the same log and LSN. Once the client records a
+  boundary, later commits with a segment must supply leaf hashes.
+
 - **Page reordering** -- each leaf hash includes the `PageIdx` in its
   preimage, so swapping two pages produces different hashes.
 
 ### Not Defended Against
 
-- **First-fetch compromise (TOFU gap)** -- a fresh client that has never seen
-  a log has no baseline. If the remote serves tampered data on the very first
-  pull, the client will trust it. The `require_leaf_hashes` config flag
-  mitigates this for new deployments.
+- **Writer authentication** -- commits are unsigned and the client has no
+  independently pinned head. A remote can supply a self-consistent new
+  commit and matching pages, including on a log with an established boundary.
+  Strict mode requires verification metadata even on the first fetch.
+
 - **Server-side access control** -- the system verifies integrity, not
   authorization. It does not prevent unauthorized reads or writes at the
   remote API level.
@@ -102,8 +95,7 @@ This two-phase structure (leaf hashes -> Merkle root -> `CommitHash`) means:
 
 - **Leaf hashes** can verify individual pages on the read path without
   touching other pages or reconstructing the tree.
-- **CommitHash** verifies the entire commit after hydration, when all pages
-  are locally available.
+- **CommitHash** binds the indexed leaves and commit metadata at fetch time.
 
 The `CommitHashBuilder` enforces that pages are written in sorted order by
 `PageIdx`, ensuring deterministic tree construction:
@@ -186,113 +178,45 @@ fetch-time verification.
 If `require_leaf_hashes` is enabled and the commit has no leaf hashes, the
 read is rejected with `LogicalErr::MissingLeafHashes`.
 
-### 3. Post-Hydrate CommitHash Verification
+### 3. Post-Hydrate Verification
 
-After `snapshot_hydrate()` downloads all missing pages for a snapshot, the
-runtime recomputes `CommitHash` for every commit by reading all pages back
-from storage and feeding them through `CommitHashBuilder`:
-
-```rust
-// In Runtime::verify_snapshot_commit_hashes()
-for commit in reader.commits(snapshot) {
-    // ... rebuild CommitHashBuilder from stored pages ...
-    let recomputed = builder.build();
-    if &recomputed != commit_hash {
-        return Err(LogicalErr::CommitHashMismatch {
-            log, lsn, expected, actual,
-        }.into());
-    }
-}
-```
-
-This is the strongest verification: it proves that the complete set of pages
-for a commit matches the `CommitHash` that was recorded when the commit was
-originally pushed. It catches any inconsistency that per-page leaf hash
-checks might miss (e.g., a missing page, a page assigned to the wrong
-commit, or metadata tampering).
-
-This verification is only possible when all pages for a commit are locally
-available, which is why it runs after hydration rather than on every read.
+After hydration the runtime verifies each nonempty leaf index against the
+commit hash and checks the cached pages visible in the snapshot against their
+leaves. Overwritten and truncated pages can be absent from the cache.
 
 ## Trust Boundary
 
 ### Trust-on-First-Use (TOFU)
 
-The first time a client pulls a log, it has no prior knowledge of whether
-that log should contain leaf hashes. The client records the first LSN where
-it observes leaf hashes as the **TOFU boundary** (`leaf_hash_min_lsn` on the
-`Volume`). From that point forward, any commit at or above that LSN without
-leaf hashes is rejected.
-
-The boundary is established in two places:
-
-- **On pull**: after fetching the log, the runtime scans for the first commit
-  with leaf hashes and persists the boundary via `set_leaf_hash_min_lsn`.
-- **On push**: after a successful push (which always includes leaf hashes),
-  the boundary is set to the pushed LSN.
-
-### Anti-Stripping Defenses
-
-Three mechanisms prevent a compromised remote from stripping leaf hashes:
-
-1. **TOFU boundary** (`leaf_hash_min_lsn` on `Volume`) -- persisted locally
-   per volume. Once set, commits at or above that LSN without leaf hashes
-   cause `LogicalErr::MissingLeafHashes` during fetch.
-
-2. **In-band flag** (`leaf_hashes_required` on `Commit`) -- set to `true` on
-   every pushed commit. When a client sees this flag during fetch, it
-   establishes the TOFU boundary if not already set. This protects new
-   clients pulling an existing log: the flag is embedded in the commit stream
-   itself, so a remote cannot strip it without altering the commit (which
-   would break the `CommitHash`).
-
-3. **Config flag** (`require_leaf_hashes`) -- when enabled, the client
-   requires leaf hashes on all commits regardless of TOFU state. This
-   eliminates the TOFU gap entirely but rejects legacy commits that predate
-   the leaf hash feature.
+The client records the earliest observed LSN with a nonempty leaf index or
+`leaf_hashes_required = true`. The boundary is keyed by remote log, shared by
+all volumes using that log, and written in the same local transaction as the
+commits accepted by a fetch or successful push.
 
 ### Enforcement in FetchLog
 
-The `FetchLog` action enforces the trust boundary on every fetched commit:
+The boundary applies to the commit that establishes it. At or above that LSN,
+a commit with a segment needs a leaf index matching its pages and hash. A
+commit that changes only the volume page count omits the segment and must
+match the zero-page `CommitHash` computed with the empty-tree sentinel.
+Strict mode applies these rules to every fetched LSN.
 
-```rust
-// In FetchLog::run()
-if let Some(min_lsn) = leaf_hash_min {
-    if commit.lsn >= min_lsn && commit.leaf_hashes.is_empty() {
-        return Err(LogicalErr::MissingLeafHashes {
-            log, lsn: commit.lsn, min_lsn,
-        }.into());
-    }
-}
-
-// Establish boundary on first commit with leaf hashes
-if leaf_hash_min.is_none() && !commit.leaf_hashes.is_empty() {
-    leaf_hash_min = Some(commit.lsn);
-}
-
-// In-band enforcement
-if commit.leaf_hashes_required && leaf_hash_min.is_none() {
-    leaf_hash_min = Some(commit.lsn);
-}
-```
+The in-band flag signals the writer's intent. It is outside the `CommitHash`
+preimage, so removing it leaves the hash unchanged. Once the client has
+observed the flag or leaf hashes, its local boundary survives later omissions.
+A checkpoint re-fetch must match the entire previously stored commit.
 
 ## Backward Compatibility
 
-The leaf hash system was introduced after the initial release. Legacy commits
-(created before the feature existed) have an empty `LeafHashIndex` and no
-`leaf_hashes_required` flag. The system handles these gracefully:
+By default, legacy commits below the boundary can be read without leaf hashes.
+Existing local stores retain their commits. When the client first records
+integrity state for a log, it considers both older volume boundaries and
+already stored commits. New pushes set the in-band flag, including for
+page-count-only commits.
 
-- **Empty leaf hashes are allowed below the TOFU boundary.** If no boundary
-  has been established, legacy commits pass through without verification.
-- **The TOFU boundary only moves forward.** Once established, it never
-  regresses, so legacy commits at lower LSNs remain valid.
-- **`require_leaf_hashes` breaks backward compatibility intentionally.** When
-  this config flag is set, all commits must have leaf hashes. This is
-  appropriate for new deployments but will reject legacy commits.
-- **New pushes always include leaf hashes.** The `RemoteCommit` action
-  unconditionally computes leaf hashes and sets `leaf_hashes_required = true`
-  on every pushed commit, ensuring that the log transitions to full coverage
-  over time.
+Mixed-version writers on one log are unsupported. If a pre-Merkle writer
+pushes a commit with pages after the log has a boundary, a Merkle-aware client
+that has observed the boundary refuses that commit.
 
 ## Performance
 
@@ -304,8 +228,7 @@ The leaf hash system was introduced after the initial release. Legacy commits
   The per-page overhead is on the order of microseconds.
 - **Merkle tree construction** -- built once per commit during push. Cost is
   O(n) in the number of pages, dominated by leaf hashing.
-- **Post-hydrate verification** -- reads all pages for each commit in the
-  snapshot. This is a one-time cost after hydration, not on the hot path.
+- **Post-hydrate verification** -- checks the visible cached pages and their commit indexes. This is a one-time cost after hydration, not on the hot path.
 
 ### Storage Overhead
 
@@ -337,8 +260,7 @@ A boolean flag set in `GraftConfig`:
 ```rust
 pub struct GraftConfig {
     // ...
-    /// if true, all commits must include leaf hashes --
-    /// the TOFU grace period is eliminated
+    /// Require Merkle verification from the first remote LSN.
     #[serde(default)]
     pub require_leaf_hashes: bool,
 }
@@ -347,8 +269,9 @@ pub struct GraftConfig {
 When `true`:
 
 - The `leaf_hash_min_lsn` passed to `FetchLog` is forced to `LSN::FIRST`,
-  meaning every commit on every log must have leaf hashes.
-- `read_page` rejects any page read from a commit without leaf hashes.
+  requiring Merkle verification even for the first commit on a log.
+- Reads and hydration require leaf hashes on remote commits with segments.
+  Unpushed local writes remain readable.
 
 When `false` (default):
 
@@ -364,14 +287,9 @@ This flag is appropriate for:
 
 ### Lazy Loading and CommitHash Verification
 
-Graft supports lazy page loading: pages are fetched on demand rather than
-all at once. The `CommitHash` covers all pages in a commit, so it can only
-be verified when every page is locally available. The per-page leaf hash
-check provides integrity on the lazy path, but the full `CommitHash`
-verification only runs after explicit hydration (`snapshot_hydrate`).
-
-An application that reads only a subset of pages will get per-page integrity
-from leaf hashes but will not verify the `CommitHash` for that commit.
+Fetch verifies the index and its binding to the supplied commit hash before
+individual pages are available. A lazy read checks the requested page.
+Hydration extends this check to all pages visible in the snapshot.
 
 ### TOFU Gap for Fresh Clients
 
@@ -398,3 +316,5 @@ Each `CommitHash` covers a single commit's pages. There is no chained hash
 linking commits together (e.g., each commit hashing the previous commit's
 hash). Commit ordering and log integrity are handled by the remote's LSN
 sequencing, not by the Merkle system.
+
+Signed commits and independently pinned log heads are future work.

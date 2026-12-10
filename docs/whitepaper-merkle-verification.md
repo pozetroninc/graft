@@ -11,20 +11,20 @@
 Lazy partial replication enables edge applications to synchronize only the
 database pages they access, dramatically reducing bandwidth and startup latency.
 However, this replication model introduces an integrity gap: when individual
-pages are fetched on demand from untrusted remote storage, clients cannot verify
-that the data they receive is authentic without downloading the entire database.
+pages are fetched on demand from untrusted remote storage, clients need a way to check
+each page against its commit before the rest of the database is available.
 We present a three-layer Merkle verification system for Graft, an open-source
 transactional storage engine for SQLite databases. Our construction provides
 per-page integrity verification on the read path using BLAKE3 leaf hashes,
 full-commit binding via a Merkle tree whose root is incorporated into the
 CommitHash, and a trust-on-first-use boundary with anti-stripping defenses that
-prevent downgrade attacks. The system adds 36 bytes of storage overhead per page
+enforce the verification policy once observed. The system adds 36 bytes of storage overhead per page
 in the commit metadata, introduces no additional network round-trips, and
 imposes sub-microsecond verification latency per page read on modern hardware.
 We analyze the security properties of each layer and demonstrate that the
-construction detects storage-level corruption, transport-level tampering, and
-application-level forgery while maintaining backward compatibility with
-pre-existing unverified commits.
+construction detects storage corruption and page data inconsistent with its
+commit. Commits are unsigned and log heads are unpinned. A remote can supply
+a self-consistent new commit and pages without establishing who wrote them.
 
 ---
 
@@ -83,21 +83,19 @@ data can also recompute the CRC.
 
 ### 1.3 Contributions
 
-We present a Merkle-based verification system that addresses all four attack
-surfaces while preserving the performance characteristics that make lazy
-replication practical. Our contributions are:
+We present a Merkle-based verification system that checks individual pages
+and preserves the commit history a client has already observed. Our contributions are:
 
 - A **per-page leaf hash scheme** using BLAKE3 [2] with domain-separated
   inputs, enabling constant-time verification of individual pages on the read
   path without requiring any other pages to be present.
 
 - A **Merkle tree construction** that binds all page hashes for a commit into
-  a single CommitHash, enabling full-commit verification after hydration and
-  supporting Merkle inclusion proofs for arbitrary page subsets.
+  a single CommitHash, enabling verification of the leaf index at fetch time
+  and supporting Merkle inclusion proofs for arbitrary page subsets.
 
-- A **trust-on-first-use (TOFU) boundary** with three independent
-  anti-stripping mechanisms that prevent downgrade attacks against the
-  verification system itself.
+- A **trust-on-first-use (TOFU) boundary** shared by all local volumes
+  using a log, with an in-band signal and a strict configuration option.
 
 - An analysis of the security properties and performance characteristics of
   the construction in the context of a production storage engine.
@@ -168,8 +166,8 @@ resistance, second-preimage resistance, and pseudorandomness as specified [2].
 Given the threat model above, we require the following properties:
 
 **Property 1 (Page integrity).** For any page `p` at index `i` in a commit
-with leaf hashes, the client detects with overwhelming probability if the page
-data has been modified after the commit was created.
+with a fixed leaf index, the client detects with overwhelming probability if
+the page data differs from the page represented by that index.
 
 Formally: given a commit `C` with `LeafHashIndex` `L`, for any page index `i`
 such that `L[i]` exists, and any page `p' != p` where `p` is the authentic
@@ -186,17 +184,15 @@ Formally: for any two distinct inputs `(LogId, LSN, PageCount, Pages)` and
 fixed prefix byte).
 
 **Property 3 (Anti-stripping).** Once a client has observed leaf hashes on a
-log, subsequent commits on that log without leaf hashes are rejected. This
-property is enforced through multiple independent mechanisms to resist
-degradation.
+log, fetched commits with a segment at or above that LSN require leaf hashes.
+A page-count-only commit must match the zero-page Merkle hash.
 
 **Property 4 (Domain separation).** Leaf hashes for different page indices
 are computed over distinct domains, preventing an attacker from substituting
 one page's data at a different index without detection.
 
-**Property 5 (Backward compatibility).** The system gracefully handles
-commits created before the verification system was deployed, verifying what
-is available without rejecting legacy data.
+**Property 5 (Backward compatibility).** In the default configuration,
+clients accept legacy commits below the observed boundary.
 
 ---
 
@@ -240,8 +236,8 @@ multi-client consistency detection.
 ### 3.5 CONIKS and Key Transparency
 
 CONIKS [8] and the broader key transparency effort [9] use Merkle prefix trees
-to provide verifiable key directories. These systems share our goal of enabling
-clients to verify that a server is not presenting forged data. However, key
+to provide verifiable key directories. These systems use external trust anchors
+to establish the provenance of the data they verify. However, key
 transparency systems must handle a dynamic, multi-writer setting with privacy
 constraints, whereas our system operates on a simpler model of immutable
 commits from a single writer per log.
@@ -272,9 +268,8 @@ rather than replacing SQLite's internal integrity checks.
 
 Our verification system consists of three layers, each addressing a subset of
 the threat model. The layers are designed to compose: Layer 1 provides
-immediate per-page verification on every read, Layer 2 provides full-commit
-verification after all pages are available, and Layer 3 prevents an attacker
-from disabling Layers 1 and 2.
+immediate per-page verification on every read, Layer 2 verifies the binding of the leaf
+index to commit metadata, and Layer 3 enforces the observed log boundary.
 
 ### 4.1 Layer 1: Per-Page Leaf Hashes
 
@@ -533,38 +528,14 @@ tree's leaf array) and the corresponding `PageIdx` values, enabling the
 verifier to reconstruct leaf hashes from page data without knowing the tree's
 internal leaf ordering.
 
-#### 4.2.5 Full-Commit Verification After Hydration
+#### 4.2.5 Snapshot Verification After Hydration
 
-When a client hydrates a snapshot (downloads all missing pages), the runtime
-performs full-commit verification by recomputing the `CommitHash` from the
-stored page data:
-
-```
-Algorithm 8: VerifySnapshotCommitHashes
-Input:  snapshot
-Output: success or error
-
-1. For each commit in snapshot.commits:
-2.     If commit.commit_hash is None: continue
-3.     If commit.segment_idx is None: continue
-4.     builder <- CommitHashBuilder.new(commit.log, commit.lsn,
-                                        commit.page_count,
-                                        commit.segment_idx.page_count)
-5.     For each pageidx in commit.segment_idx.pageset (sorted):
-6.         page <- ReadPage(commit.segment_id, pageidx)
-7.         If page is None: return Error(PageNotFound)
-8.         builder.write_page(pageidx, page)
-9.     recomputed <- builder.build()
-10.    If recomputed != commit.commit_hash:
-11.        return Error(CommitHashMismatch)
-```
-
-This full verification closes the gap inherent in lazy loading: while
-individual page reads verify against leaf hashes, only full-commit
-verification confirms that the Merkle tree structure itself is authentic. A
-sophisticated attacker who controls the remote could potentially serve a
-consistent set of fake leaf hashes and matching pages, but only if they can
-also forge the `CommitHash` (see Section 5.2).
+Fetch checks a nonempty leaf index against the segment page indices and
+recomputes the commit hash from those leaves and the supplied metadata.
+After hydration, the runtime checks this binding and verifies every visible
+cached page of a Merkle commit against its leaf. Pages hidden by later
+writes or truncation can be absent. Both checks use the supplied commit as
+their reference.
 
 ### 4.3 Layer 3: Trust-on-First-Use Boundary
 
@@ -579,100 +550,31 @@ breaking the cryptography but by preventing it from being applied.
 
 #### 4.3.2 Trust Boundary Establishment
 
-We address the stripping problem through a trust-on-first-use (TOFU) boundary
-with three independent enforcement mechanisms:
+**Persisted log boundary.** The client records the earliest LSN at which it
+sees a nonempty leaf index or the in-band flag. Fetch stores the boundary
+and commits in one local transaction. All volumes following the log share
+this state. A re-fetch, including one requested by a checkpoint list, must
+match any commit already stored for that log and LSN.
 
-**Mechanism 1: Per-volume persisted boundary.** Each `Volume` record includes
-a `leaf_hash_min_lsn` field. When a client first observes a commit with leaf
-hashes on a volume's remote log, it records that commit's LSN as the boundary.
-The boundary is persisted to local storage and is never lowered:
+**In-band flag.** A commit with `leaf_hashes_required = true` establishes the
+boundary at its own LSN. At or above the boundary, a commit with a segment
+requires a matching leaf index. A commit without a segment must match the
+hash for zero pages (Section 4.2.1). The flag is outside the hash preimage.
+A remote can remove it without changing the hash, but cannot erase the
+boundary a client has already stored.
 
-```
-Algorithm 9: EstablishTrustBoundary
-Input:  volume, commit
-
-1. If volume.leaf_hash_min_lsn is None
-   AND NOT commit.leaf_hashes.is_empty():
-2.     volume.leaf_hash_min_lsn <- commit.lsn
-3.     PersistVolume(volume)
-```
-
-Once established, any commit at or above the boundary LSN that lacks leaf
-hashes is rejected:
-
-```
-Algorithm 10: EnforceTrustBoundary
-Input:  leaf_hash_min_lsn, commit
-Output: success or error
-
-1. If leaf_hash_min_lsn is Some(min_lsn):
-2.     If commit.lsn >= min_lsn AND commit.leaf_hashes.is_empty():
-3.         return Error(MissingLeafHashes)
-```
-
-The boundary is persisted on the client side, so an attacker who only
-controls the remote cannot lower or reset it. A client that has ever seen
-leaf hashes on a log will always require them going forward.
-
-**Mechanism 2: Client-side configuration flag.** The Graft runtime accepts a
-`require_leaf_hashes` configuration parameter. When enabled, the runtime
-requires leaf hashes on *all* commits regardless of the TOFU boundary,
-effectively setting the boundary to `LSN::FIRST`:
-
-```
-Algorithm 11: ConfigurationEnforcement
-Input:  require_leaf_hashes flag, leaf_hash_min_lsn
-
-1. If require_leaf_hashes:
-2.     effective_min <- LSN::FIRST
-3. Else:
-4.     effective_min <- leaf_hash_min_lsn
-```
-
-This mechanism provides an escape hatch for deployments that can guarantee all
-commits will have leaf hashes (e.g., newly provisioned systems with no legacy
-data). It also serves as a defense-in-depth measure: even if an attacker
-could somehow reset the persisted boundary, the configuration flag provides
-an independent enforcement point.
-
-**Mechanism 3: In-band `leaf_hashes_required` flag.** Each `Commit` record
-includes a boolean `leaf_hashes_required` field. When set to `true` on any
-commit in a log, it establishes the trust boundary for that log from that
-commit's LSN onward. This flag is propagated through the log: once set, it
-cannot be unset.
-
-```
-Algorithm 12: InBandEnforcement
-Input:  commit, leaf_hash_min (mutable)
-
-1. If commit.leaf_hashes_required AND leaf_hash_min is None:
-2.     leaf_hash_min <- Some(commit.lsn)
-```
-
-The in-band flag provides a mechanism for the data *producer* to signal that
-integrity data should be present, complementing the consumer-side TOFU
-boundary. An attacker who strips leaf hashes from a commit must also strip the
-`leaf_hashes_required` flag from all preceding commits to avoid triggering
-the boundary, significantly raising the bar for a successful stripping attack.
+**Strict configuration.** With `require_leaf_hashes`, the same checks apply
+from the first remote LSN, even on a fresh client.
 
 #### 4.3.3 Push Boundary
 
-When a client pushes a local commit to the remote, it always includes leaf
-hashes and records the pushed LSN as the trust boundary. This ensures that any
-client that has ever *written* to a log establishes a trust boundary, even
-before observing any remote commits:
+A Merkle-aware writer sets the in-band flag on every push. The client records
+the observed boundary atomically with the local copy of the successful push,
+including a push that changes only the volume page count.
 
-```
-Algorithm 13: PushBoundary
-Input:  volume, pushed_lsn
-
-1. SetLeafHashMinLSN(volume.vid, pushed_lsn)
-```
-
-Since every push includes leaf hashes, the pushed LSN is a valid trust
-boundary. Subsequent fetches from the remote will enforce this boundary,
-ensuring that an attacker cannot strip leaf hashes from commits that were
-pushed with them.
+Mixed-version writers on one log are unsupported. A pre-Merkle writer can
+publish a commit with pages and no leaves after the boundary, but Merkle-aware
+clients that have observed the boundary will refuse that commit.
 
 ---
 
@@ -681,8 +583,8 @@ pushed with them.
 ### 5.1 Single-Page Corruption Detection
 
 **Theorem 1.** *Under the collision resistance of BLAKE3, an adversary cannot
-substitute a page `p'` for the authentic page `p` at index `i` without
-detection, provided the commit contains a `LeafHashIndex` entry for index `i`.*
+substitute a page `p'` for the page `p` at index `i` without detection,
+given the fixed leaf entry for that page in the referencing commit.*
 
 *Proof.* The leaf hash for page `p` at index `i` is computed as
 `H(i || p)` where `H` is BLAKE3 and `||` denotes concatenation. The
@@ -704,7 +606,7 @@ regardless of whether corruption occurs in transit or at rest. `\square`
 ### 5.2 Full-Commit Verification
 
 **Theorem 2.** *If a client holds the authentic `CommitHash` for a commit, and
-has all pages for that commit, then full-commit verification (Algorithm 8)
+has all pages for that commit, then recomputing the hash from those pages
 detects any modification to any page, the page ordering, the page count, the
 log identity, or the LSN.*
 
@@ -741,58 +643,22 @@ In each case, producing the original `CommitHash` from modified inputs
 requires a second-preimage attack on BLAKE3, which succeeds with probability
 at most `2^{-248}` (accounting for the fixed prefix byte). `\square`
 
-**Corollary 1.** *Full-commit verification after hydration detects any forgery
-by a compromised remote that serves a consistent but inauthentic set of pages,
-provided the client has previously obtained the authentic `CommitHash` through
-a trusted channel.*
-
-The trust in the `CommitHash` may be established through the commit log
-(where the `CommitHash` was observed in a previously verified commit) or
-through an out-of-band mechanism. The TOFU boundary (Section 4.3) ensures
-that once a `CommitHash` has been observed, future commits cannot downgrade
-to an unverified mode.
+The theorem assumes an independently trusted hash. A previously stored
+commit provides a local baseline for that LSN. Hash verification alone
+cannot identify the author of a previously unseen commit.
 
 ### 5.3 Anti-Stripping Defense
 
-**Theorem 3.** *An attacker who can modify commit metadata but cannot modify
-the client's persistent state or configuration can strip leaf hashes from at
-most the first sequence of commits observed by a fresh client.*
-
-*Proof.* We analyze each anti-stripping mechanism:
-
-**(a) TOFU boundary.** Once the client observes any commit with leaf hashes,
-it records `leaf_hash_min_lsn` in persistent local storage. Subsequent commits
-at or above this LSN without leaf hashes are rejected (Algorithm 10). The
-attacker cannot modify local storage (by assumption), so the boundary cannot
-be lowered.
-
-**(b) Configuration flag.** If `require_leaf_hashes` is set, the effective
-boundary is `LSN::FIRST`, requiring leaf hashes on all commits. This is a
-client-side configuration that the attacker cannot modify.
-
-**(c) In-band flag.** If any commit in the log has `leaf_hashes_required =
-true`, the client establishes the trust boundary at that commit's LSN. To
-strip leaf hashes without triggering this mechanism, the attacker must also
-strip the `leaf_hashes_required` flag from all earlier commits.
-
-The three mechanisms are independent: defeating any one of them does not
-affect the others. An attacker must simultaneously defeat all three to
-successfully strip leaf hashes from a log:
-
-1. Prevent the client from ever observing a commit with leaf hashes (to
-   avoid establishing the TOFU boundary).
-2. Ensure the client is not configured with `require_leaf_hashes`.
-3. Strip the `leaf_hashes_required` flag from all commits.
-
-Condition (2) is outside the attacker's control. Condition (3) requires
-modifying commit metadata, but if the attacker is selectively stripping
-fields, they must do so consistently across all commits, which becomes
-increasingly difficult as the log grows. Condition (1) means the attack is
-only viable for fresh clients that have never observed the log. `\square`
+A remote cannot remove leaves from a page-bearing commit and pass fetch
+once the client requires hashes at that LSN. The requirement comes from
+strict configuration, an already stored boundary, or evidence in the current
+fetch. On first observation a remote can omit both the leaves and the flag
+if strict mode is disabled. Even in strict mode it can supply a different
+self-consistent, previously unseen commit.
 
 ### 5.4 Domain Separation
 
-**Theorem 4.** *An attacker cannot substitute the page at index `i` with the
+**Theorem 4.** *For a fixed leaf index, an attacker cannot substitute the page at index `i` with the
 page from index `j != i` without detection, even if the pages have different
 contents.*
 
@@ -812,29 +678,9 @@ is unambiguous. `\square`
 
 ### 5.5 Trust Boundary Monotonicity
 
-**Property.** *The `leaf_hash_min_lsn` for a volume is monotonically
-non-decreasing: once set, it is never lowered, and it can only be advanced
-(never retracted) by subsequent operations.*
-
-The implementation enforces this property through the
-`set_leaf_hash_min_lsn` method, which only sets the boundary if it is
-currently `None`:
-
-```rust
-pub fn set_leaf_hash_min_lsn(&self, vid: &VolumeId, min_lsn: LSN) {
-    let mut volume = self.read.volume(vid)?;
-    if volume.leaf_hash_min_lsn.is_none() {
-        volume.leaf_hash_min_lsn = Some(min_lsn);
-        self.ks().volumes.insert(vid.clone(), volume)?;
-    }
-}
-```
-
-This write-once semantics ensures that an attacker who gains transient control
-of the client (e.g., through a compromised library version) cannot lower the
-trust boundary to re-enable stripping. The boundary is a monotonic commitment:
-once the client has decided to require leaf hashes from a certain LSN, that
-decision is permanent.
+The stored boundary is the earliest observed LSN for a log. Accepting a later
+commit cannot move it to a later LSN. Validation uses the local state under
+the storage write lock and commits the batch only after all checks succeed.
 
 ---
 
@@ -938,21 +784,12 @@ pages, making it practical even for very large commits.
 
 ## 7. Limitations and Future Work
 
-### 7.1 Lazy Loading Verification Gap
+### 7.1 Trust in the Commit Hash
 
-The most significant limitation of the current construction is the gap
-between per-page verification (Layer 1) and full-commit verification
-(Layer 2). During lazy operation, a client may hold only a subset of pages
-and can verify each page individually against its leaf hash. However, the
-client cannot verify the `CommitHash`---and therefore cannot confirm that the
-leaf hashes themselves are authentic---until all pages have been fetched and
-the full Merkle tree can be reconstructed.
-
-This means that during lazy operation, the client trusts the `LeafHashIndex`
-as received from the remote. A compromised remote that can forge both the
-`LeafHashIndex` and the corresponding pages can serve convincing but
-inauthentic data until full hydration occurs and the `CommitHash` mismatch is
-detected.
+The client can verify the leaf index against the supplied commit hash before
+fetching page data. A remote can generate matching metadata, hashes and
+pages for a previously unseen commit. Full hydration uses the same reference
+and therefore gives no additional assurance about its origin.
 
 The Merkle inclusion proof mechanism (Section 4.2.3) provides a partial
 mitigation: a client that has obtained the `CommitHash` through a trusted
@@ -976,7 +813,8 @@ where all legitimate commits are guaranteed to have leaf hashes. For
 mixed-deployment scenarios where some legacy commits lack leaf hashes, the
 TOFU gap remains.
 
-Future work could explore integration with an external transparency
+Signed commits and independently pinned log heads are future work.
+Other options include integration with an external transparency
 log or gossip protocol that would allow fresh clients to verify that they
 are seeing the same log state as other clients, similar to Certificate
 Transparency's approach.
@@ -1020,15 +858,13 @@ the complete dataset.
 Layer 1 (per-page leaf hashes) provides immediate, constant-time verification
 on every page read, detecting both storage-level corruption and transport-level
 tampering with approximately 1 us of overhead per page. Layer 2 (Merkle tree
-binding) connects individual page hashes to a single `CommitHash`, enabling
-full-commit verification after hydration and supporting efficient inclusion
-proofs. Layer 3 (trust-on-first-use boundary with anti-stripping defenses)
-prevents an attacker from disabling the verification system by stripping
-integrity metadata from commits.
+binding) connects the leaf index to a single `CommitHash` and supports
+inclusion proofs. Layer 3 enforces a durable per-log boundary for the
+client. Subsequent fetches preserve commits already stored at each LSN.
 
 The system adds 36 bytes of storage overhead per page (0.88% of page data),
-requires no additional network round-trips, and is fully backward-compatible
-with pre-existing unverified commits. The construction has been implemented
+requires no additional network round-trips, and allows legacy commits below
+the boundary in the default configuration. The construction has been implemented
 and deployed in the Graft storage engine, providing integrity guarantees for
 lazy-replicated SQLite databases at the edge.
 

@@ -151,7 +151,10 @@ impl Runtime {
 // volume methods
 impl Runtime {
     pub fn volume_iter(&self) -> impl Iterator<Item = Result<Volume>> {
-        self.storage().read().iter_volumes().map_err(GraftErr::from)
+        let reader = self.storage().read();
+        reader
+            .iter_volumes()
+            .map(move |volume| Ok(reader.with_log_boundary(volume?)?))
     }
 
     pub fn volume_exists(&self, vid: &VolumeId) -> Result<bool> {
@@ -185,7 +188,8 @@ impl Runtime {
 
     /// retrieves an existing volume. returns `LogicalErr::VolumeNotFound` if missing
     pub fn volume_get(&self, vid: &VolumeId) -> Result<Volume> {
-        Ok(self.storage().read().volume(vid)?)
+        let reader = self.storage().read();
+        Ok(reader.with_log_boundary(reader.volume(vid)?)?)
     }
 
     /// removes a volume but leaves the underlying logs in place
@@ -196,18 +200,7 @@ impl Runtime {
     /// fetches the latest changes to the remote and then pulls them into the volume
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
         let volume = self.inner.storage.read().volume(&vid)?;
-        self.fetch_log(volume.remote.clone(), None, volume.leaf_hash_min_lsn)?;
-
-        // Persist the trust-on-first-use boundary if not already set.
-        // Scan the remote log for the first commit with leaf hashes.
-        if volume.leaf_hash_min_lsn.is_none() {
-            let reader = self.storage().read();
-            if let Some(first_lsn) = reader.first_lsn_with_leaf_hashes(&volume.remote)? {
-                self.storage()
-                    .read_write()
-                    .set_leaf_hash_min_lsn(&vid, first_lsn)?;
-            }
-        }
+        self.fetch_log(volume.remote.clone(), None, None)?;
 
         if volume.pending_commit.is_some() {
             self.storage().read_write().recover_pending_commit(&vid)?;
@@ -327,10 +320,20 @@ impl Runtime {
             .unwrap_or_default();
         for commit in reader.commits(snapshot) {
             let commit = commit?;
-            commit.verify_leaf_index()?;
             let Some(idx) = &commit.segment_idx else {
+                // Local forks can assign a new log/LSN to a page-count-only commit.
+                if snapshot.is_local_log(&commit.log) && commit.leaf_hashes.is_empty() {
+                    continue;
+                }
+                let min_lsn = if self.inner.require_leaf_hashes {
+                    Some(LSN::FIRST)
+                } else {
+                    reader.log_boundary(&commit.log)?
+                };
+                commit.verify_leaf_index(min_lsn)?;
                 continue;
             };
+            commit.verify_leaf_index(None)?;
             let visible = remaining.cut(&idx.pageset);
             if commit.leaf_hashes.is_empty() {
                 continue;

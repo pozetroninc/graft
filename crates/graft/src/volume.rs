@@ -68,8 +68,9 @@ pub struct Volume {
     #[bilrost(5)]
     pub pending_commit: Option<PendingCommit>,
 
-    /// The first LSN on the remote log where leaf hashes were present.
-    /// Once set, all commits at this LSN or higher must have leaf hashes.
+    /// Earliest observed Merkle requirement on the remote log. Runtime
+    /// volume lookups reflect the per-log record. Tag 6 is retained for
+    /// stores that persisted this boundary on individual volumes.
     #[bilrost(6)]
     pub leaf_hash_min_lsn: Option<LSN>,
 }

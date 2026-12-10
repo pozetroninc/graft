@@ -9,7 +9,9 @@ use thin_vec::ThinVec;
 use crate::LogicalErr;
 use crate::core::{
     LogId, PageCount, PageIdx, SegmentId,
-    commit_hash::{Blake3Algorithm, CommitHash, CommitMetadata, compute_leaf_hash},
+    commit_hash::{
+        Blake3Algorithm, CommitHash, CommitHashBuilder, CommitMetadata, compute_leaf_hash,
+    },
     logref::LogRef,
     lsn::LSN,
     page::Page,
@@ -205,9 +207,8 @@ pub struct Commit {
     #[bilrost(8)]
     pub leaf_hashes: LeafHashIndex,
 
-    /// When true, all commits at this LSN or higher on this log must include
-    /// leaf hashes. Once set on any commit, it cannot be unset — the flag
-    /// propagates forward through the log.
+    /// Establishes the per-log Merkle requirement at this LSN, including
+    /// for this commit. Readers remember the boundary across fetches.
     #[bilrost(9)]
     pub leaf_hashes_required: bool,
 }
@@ -227,13 +228,43 @@ impl Commit {
         }
     }
 
-    pub(crate) fn verify_leaf_index(&self) -> Result<(), LogicalErr> {
-        // Legacy commits have no leaf index and may use a different hash scheme.
-        if self.leaf_hashes.is_empty() {
+    pub(crate) fn establishes_leaf_hash_boundary(&self) -> bool {
+        self.leaf_hashes_required || !self.leaf_hashes.is_empty()
+    }
+
+    /// A page-count-only commit binds its metadata to the empty Merkle tree.
+    pub(crate) fn check_required_leaf_hashes(
+        &self,
+        min_lsn: Option<LSN>,
+    ) -> Result<(), LogicalErr> {
+        if !self.leaf_hashes.is_empty() {
             return Ok(());
         }
+        let Some(min_lsn) = min_lsn
+            .filter(|&min| self.lsn >= min)
+            .or(self.leaf_hashes_required.then_some(self.lsn))
+        else {
+            // Legacy commits may use a different hash scheme.
+            return Ok(());
+        };
+        if self.segment_idx.is_some() {
+            return Err(LogicalErr::MissingLeafHashes {
+                log: self.log.clone(),
+                lsn: self.lsn,
+                min_lsn,
+            });
+        }
+        let actual =
+            CommitHashBuilder::new(self.log.clone(), self.lsn, self.page_count, PageCount::ZERO)
+                .build();
+        self.check_hash(actual)
+    }
+
+    pub(crate) fn verify_leaf_index(&self, min_lsn: Option<LSN>) -> Result<(), LogicalErr> {
+        if self.leaf_hashes.is_empty() {
+            return self.check_required_leaf_hashes(min_lsn);
+        }
         let invalid = || LogicalErr::InvalidMerkleCommit { commit: self.logref() };
-        let expected = self.commit_hash.as_ref().ok_or_else(invalid)?;
         let segment = self.segment_idx.as_ref().ok_or_else(invalid)?;
         let count = segment.page_count();
         if count.to_usize() != self.leaf_hashes.len() {
@@ -251,6 +282,14 @@ impl Commit {
             .ok_or_else(invalid)?;
         let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
         let actual = CommitHash::from_root(metadata.as_bytes(), &root);
+        self.check_hash(actual)
+    }
+
+    fn check_hash(&self, actual: CommitHash) -> Result<(), LogicalErr> {
+        let expected = self
+            .commit_hash
+            .as_ref()
+            .ok_or_else(|| LogicalErr::InvalidMerkleCommit { commit: self.logref() })?;
         if &actual != expected {
             return Err(LogicalErr::CommitHashMismatch {
                 log: self.log.clone(),

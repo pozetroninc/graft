@@ -72,6 +72,14 @@ pub enum LogicalErr {
     )]
     InvalidMerkleCommit { commit: crate::core::logref::LogRef },
 
+    #[error("Checkpoint reference to a future or missing commit at {checkpoint}")]
+    InvalidCheckpoint {
+        checkpoint: crate::core::logref::LogRef,
+    },
+
+    #[error("Fetched commit differs from the stored commit at {commit}")]
+    StoredCommitMismatch { commit: crate::core::logref::LogRef },
+
     #[error("Commit hash mismatch on log {log} at LSN {lsn}: expected {expected}, got {actual}")]
     CommitHashMismatch {
         log: LogId,

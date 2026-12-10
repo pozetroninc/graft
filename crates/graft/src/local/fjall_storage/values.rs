@@ -51,7 +51,14 @@ macro_rules! impl_fjallrepr_for_bilrost {
     };
 }
 
-impl_fjallrepr_for_bilrost!(Volume, Commit);
+// A present record with no boundary distinguishes an already scanned legacy log.
+#[derive(Clone, Message)]
+pub(super) struct LogIntegrity {
+    #[bilrost(1)]
+    pub leaf_hash_min_lsn: Option<crate::core::lsn::LSN>,
+}
+
+impl_fjallrepr_for_bilrost!(Volume, Commit, LogIntegrity);
 
 impl FjallReprRef for () {
     #[inline]

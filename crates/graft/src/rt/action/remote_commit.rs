@@ -51,15 +51,20 @@ impl Action for RemoteCommit {
                 .expect("build_segment task failed")?
         };
 
-        remote
-            .put_segment(segment_idx.sid(), segment_chunks)
-            .await?;
-
-        tracing::debug!(
-            sid = %segment_idx.sid(),
-            pages = %segment_idx.pageset().cardinality(),
-            "RemoteCommit: uploaded segment to the remote"
-        );
+        let segment_pages = segment_idx.page_count();
+        let segment_idx = if segment_pages == PageCount::ZERO {
+            None
+        } else {
+            remote
+                .put_segment(segment_idx.sid(), segment_chunks)
+                .await?;
+            tracing::debug!(
+                sid = %segment_idx.sid(),
+                pages = %segment_pages,
+                "RemoteCommit: uploaded segment to the remote"
+            );
+            Some(segment_idx)
+        };
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
@@ -81,7 +86,7 @@ impl Action for RemoteCommit {
         )?;
 
         // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
-        let maybe_checkpoint = if segment_idx.page_count() == plan.page_count {
+        let maybe_checkpoint = if segment_pages == plan.page_count {
             thin_vec![plan.commit_ref.lsn]
         } else {
             thin_vec![]
@@ -93,7 +98,7 @@ impl Action for RemoteCommit {
             plan.page_count,
         )
         .with_commit_hash(Some(commit_hash.clone()))
-        .with_segment_idx(Some(segment_idx))
+        .with_segment_idx(segment_idx)
         .with_checkpoints(maybe_checkpoint)
         .with_leaf_hashes(leaf_hashes)
         .with_leaf_hashes_required(true);
@@ -128,10 +133,6 @@ impl Action for RemoteCommit {
                 storage
                     .read_write()
                     .remote_commit_success(&self.vid, commit)?;
-
-                // After successful push, set the trust boundary on this volume.
-                // Every push includes leaf hashes, so we know this LSN has them.
-                storage.read_write().set_leaf_hash_min_lsn(&self.vid, plan.commit_ref.lsn())?;
 
                 Ok(())
             }
@@ -341,11 +342,7 @@ async fn attempt_recovery(
         FetchLog {
             log: volume.remote.clone(),
             max_lsn: None,
-            leaf_hash_min_lsn: if require_leaf_hashes {
-                Some(LSN::FIRST)
-            } else {
-                volume.leaf_hash_min_lsn
-            },
+            leaf_hash_min_lsn: require_leaf_hashes.then_some(LSN::FIRST),
         }
         .run(storage.clone(), remote.clone())
         .await?;

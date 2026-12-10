@@ -461,8 +461,7 @@ fn fetch_or_pull(runtime: &Runtime, file: &mut VolFile, pull: bool) -> Result<St
     if pull {
         runtime.volume_pull(file.vid.clone())?;
     } else {
-        let volume = runtime.volume_get(&file.vid)?;
-        runtime.fetch_log(pre.remote, None, volume.leaf_hash_min_lsn)?;
+        runtime.fetch_log(pre.remote, None, None)?;
     }
     let post = runtime.volume_status(&file.vid)?;
 

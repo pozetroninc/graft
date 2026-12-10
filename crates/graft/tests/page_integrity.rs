@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use graft::{
     GraftErr, LogicalErr,
-    core::{LeafHashIndex, LogId, PageIdx, lsn::LSN, page::Page},
+    core::{
+        CommitHashBuilder, LeafHashIndex, LogId, PageCount, PageIdx, SegmentId, commit::Commit,
+        lsn::LSN, page::Page,
+    },
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
     rt::runtime::Runtime,
@@ -56,6 +59,12 @@ impl Fixture {
             .unwrap();
         writer.commit().unwrap();
         runtime.volume_push(volume.vid.clone()).unwrap();
+    }
+
+    fn replace(&self, commit: &Commit) {
+        self.tokio
+            .block_on(self.remote.testonly_replace_commit(commit))
+            .unwrap();
     }
 
     fn publish_legacy_commit(&self) {
@@ -216,4 +225,244 @@ fn hydrate_after_truncation() {
         reader.read_page(PageIdx::FIRST).unwrap(),
         Page::test_filled(1)
     );
+}
+
+#[test]
+fn fetch_boundary_survives_reopen_without_a_volume() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let path = tempfile::tempdir().unwrap();
+    {
+        let reader = fixture.runtime(Arc::new(FjallStorage::open(path.path()).unwrap()), false);
+        reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+    }
+
+    Fixture::push_page(&writer, &volume, 2);
+    let second = LSN::FIRST.next();
+    let legacy = writer
+        .get_commit(&fixture.log, second)
+        .unwrap()
+        .unwrap()
+        .with_leaf_hashes(Default::default())
+        .with_leaf_hashes_required(false);
+    fixture.replace(&legacy);
+    let reader = fixture.runtime(Arc::new(FjallStorage::open(path.path()).unwrap()), false);
+    assert!(matches!(reader.fetch_log(fixture.log.clone(), None, None),
+        Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { lsn, min_lsn, .. }))
+        if lsn == second && min_lsn == LSN::FIRST));
+    assert!(reader.get_commit(&fixture.log, second).unwrap().is_none());
+}
+
+#[test]
+fn flag_requires_hashes_on_the_flagged_commit() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let bad = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap()
+        .with_leaf_hashes(Default::default());
+    assert!(bad.leaf_hashes_required && bad.segment_idx.is_some());
+    fixture.replace(&bad);
+    let (reader, _) = fixture.peer(false);
+    assert!(matches!(
+        reader.fetch_log(fixture.log.clone(), None, None),
+        Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+    ));
+    assert!(
+        reader
+            .get_commit(&fixture.log, LSN::FIRST)
+            .unwrap()
+            .is_none()
+    );
+    // The rejected commit must not establish a boundary.
+    fixture.replace(&bad.with_leaf_hashes_required(false));
+    reader.fetch_log(fixture.log, None, None).unwrap();
+}
+
+#[test]
+fn strict_hydrates_a_page_count_only_push() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let mut tx = writer.volume_writer(volume.vid.clone()).unwrap();
+    tx.soft_truncate(PageCount::ZERO).unwrap();
+    tx.commit().unwrap();
+    writer.volume_push(volume.vid).unwrap();
+    let (reader, volume) = fixture.peer(true);
+    reader.volume_pull(volume.vid.clone()).unwrap();
+    reader
+        .snapshot_hydrate(reader.volume_snapshot(&volume.vid).unwrap())
+        .unwrap();
+    let empty = reader
+        .get_commit(&fixture.log, LSN::FIRST.next())
+        .unwrap()
+        .unwrap();
+    assert!(empty.segment_idx.is_none());
+}
+
+#[test]
+fn flagged_empty_commit_checks_hash_and_establishes_boundary() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let with_pages = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let empty = with_pages
+        .clone()
+        .with_segment_idx(None)
+        .with_leaf_hashes(Default::default());
+    fixture.replace(&empty);
+    let (reader, _) = fixture.peer(false);
+    assert!(matches!(
+        reader.fetch_log(fixture.log.clone(), None, None),
+        Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+    ));
+    fixture.replace(&empty.clone().with_commit_hash(None));
+    assert!(matches!(
+        reader.fetch_log(fixture.log.clone(), None, None),
+        Err(GraftErr::Logical(LogicalErr::InvalidMerkleCommit { .. }))
+    ));
+    let hash = CommitHashBuilder::new(
+        fixture.log.clone(),
+        LSN::FIRST,
+        empty.page_count,
+        PageCount::ZERO,
+    )
+    .build();
+    fixture.replace(&empty.with_commit_hash(Some(hash)));
+    reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+    fixture.replace(
+        &with_pages
+            .with_lsn(LSN::FIRST.next())
+            .with_leaf_hashes(Default::default())
+            .with_leaf_hashes_required(false),
+    );
+    assert!(matches!(
+        reader.fetch_log(fixture.log, None, None),
+        Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+    ));
+}
+
+#[test]
+fn checkpoint_refetch_preserves_stored_commit() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let first = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    assert!(first.is_checkpoint());
+    let (reader, _) = fixture.peer(false);
+    reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+    Fixture::push_page(&writer, &volume, 2);
+    let mut second = writer
+        .get_commit(&fixture.log, first.lsn.next())
+        .unwrap()
+        .unwrap();
+    second.checkpoints.push(first.lsn);
+    fixture.replace(&second);
+
+    let mut changed_segment = first.clone();
+    changed_segment.segment_idx.as_mut().unwrap().sid = SegmentId::random();
+    let mut builder = CommitHashBuilder::new(
+        fixture.log.clone(),
+        first.lsn,
+        first.page_count,
+        PageIdx::FIRST.pages(),
+    );
+    builder.write_page(PageIdx::FIRST, &Page::test_filled(3));
+    let (hash, leaves) = builder.build_with_leaf_hashes();
+    let changed_pages = changed_segment
+        .clone()
+        .with_commit_hash(Some(hash))
+        .with_leaf_hashes(leaves);
+    for changed in [
+        changed_segment,
+        changed_pages,
+        first.clone().with_checkpoints(Default::default()),
+    ] {
+        fixture.replace(&changed);
+        assert!(matches!(reader.fetch_log(fixture.log.clone(), None, None),
+            Err(GraftErr::Logical(LogicalErr::StoredCommitMismatch { commit })) if commit == first.logref()));
+        assert_eq!(
+            reader.get_commit(&fixture.log, first.lsn).unwrap(),
+            Some(first.clone())
+        );
+        assert!(
+            reader
+                .get_commit(&fixture.log, second.lsn)
+                .unwrap()
+                .is_none()
+        );
+    }
+    // Re-fetch the implicit checkpoint produced by the real push path.
+    fixture.replace(&first);
+    reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+    assert_eq!(
+        reader.get_commit(&fixture.log, second.lsn).unwrap(),
+        Some(second)
+    );
+}
+
+#[test]
+fn invalid_checkpoint_reference_rolls_back_fetch() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let mut first = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    first.checkpoints.push(first.lsn.next());
+    fixture.replace(&first);
+    let (reader, volume) = fixture.peer(false);
+    assert!(matches!(
+        reader.fetch_log(fixture.log.clone(), None, None),
+        Err(GraftErr::Logical(LogicalErr::InvalidCheckpoint { .. }))
+    ));
+    assert!(
+        reader
+            .get_commit(&fixture.log, first.lsn)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reader
+            .volume_get(&volume.vid)
+            .unwrap()
+            .leaf_hash_min_lsn
+            .is_none()
+    );
+}
+
+#[test]
+fn strict_hydration_checks_previously_cached_empty_commit() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 1);
+    let legacy = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap()
+        .with_leaf_hashes_required(false)
+        .with_leaf_hashes(Default::default())
+        .with_segment_idx(None);
+    fixture.replace(&legacy);
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let permissive = fixture.runtime(storage.clone(), false);
+    let volume = permissive
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    permissive.volume_pull(volume.vid.clone()).unwrap();
+    let snapshot = permissive.volume_snapshot(&volume.vid).unwrap();
+    assert!(matches!(
+        fixture.runtime(storage, true).snapshot_hydrate(snapshot),
+        Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+    ));
 }
