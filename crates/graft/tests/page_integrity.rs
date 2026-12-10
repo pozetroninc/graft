@@ -808,9 +808,7 @@ fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
     // pull and hydrate it.
     writer.volume_push(fork.vid.clone()).unwrap();
     let peer = fixture.runtime(Arc::new(FjallStorage::open_temporary().unwrap()), true);
-    let pulled = peer
-        .volume_open(None, None, Some(fork.remote))
-        .unwrap();
+    let pulled = peer.volume_open(None, None, Some(fork.remote)).unwrap();
     peer.volume_pull(pulled.vid.clone()).unwrap();
     let pulled_snapshot = peer.volume_snapshot(&pulled.vid).unwrap();
     peer.snapshot_hydrate(pulled_snapshot.clone()).unwrap();
