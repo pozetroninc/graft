@@ -2,6 +2,9 @@
 name = "graft-android-test"
 version = "0.1.0"
 edition = "2024"
+# std::fs::File::try_lock (used by fjall for its database lock) only supports
+# Android from Rust 1.98; older toolchains fail with "try_lock() not supported".
+rust-version = "1.98"
 
 [workspace]
 
@@ -12,11 +15,6 @@ path = "src/main.rs"
 [[bin]]
 name = "graft-lock-test"
 path = "src/lock_test.rs"
-
-[patch.crates-io]
-# Patch fjall to use fcntl-based file locking on Android, where flock() is
-# unsupported by Bionic libc (returns ENOTSUP).
-fjall = { path = "../../../patches/fjall" }
 
 [dependencies]
 graft = { path = "../../../crates/graft", features = ["testutil"] }

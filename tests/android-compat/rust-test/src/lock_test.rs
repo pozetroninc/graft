@@ -1,4 +1,4 @@
-//! Test that proves fcntl-based file locking works across processes on Android.
+//! Test that proves file locking works across processes on Android.
 //!
 //! Process 1 opens a fjall database (acquires exclusive lock), then spawns
 //! Process 2 which tries to open the same database and should get a Locked error.
