@@ -1,6 +1,6 @@
 use std::{future, ops::Range, time::Duration};
 
-use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, lsn::LSN};
+use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN};
 use bilrost::{Message, OwnedMessage};
 use bytes::Bytes;
 use futures::{
@@ -49,6 +49,15 @@ pub enum RemoteErr {
 
     #[error("HTTP client setup error: {0}")]
     SetupHttp(#[from] reqwest::Error),
+
+    #[error("Requested commit {expected}, received {actual}")]
+    CommitIdentityMismatch { expected: LogRef, actual: LogRef },
+
+    #[error("Invalid segment {sid}: {source}")]
+    InvalidSegment {
+        sid: SegmentId,
+        source: std::io::Error,
+    },
 
     #[error("Failed to decode file: {0}")]
     Decode(#[from] bilrost::DecodeError),
@@ -180,7 +189,16 @@ impl Remote {
     pub async fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>> {
         let path = RemotePath::Commit(log, lsn).build();
         match self.store.read(&path).await {
-            Ok(res) => Ok(Some(Commit::decode(res)?)),
+            Ok(res) => {
+                let commit = Commit::decode(res)?;
+                if commit.log != *log || commit.lsn != lsn {
+                    return Err(RemoteErr::CommitIdentityMismatch {
+                        expected: LogRef::new(log.clone(), lsn),
+                        actual: commit.logref(),
+                    });
+                }
+                Ok(Some(commit))
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -335,5 +353,30 @@ impl Remote {
             })
             .unwrap()
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_commit_checks_requested_identity() {
+        let remote = RemoteConfig::Memory.build().unwrap();
+        let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
+        for (log, lsn) in [
+            (LogId::random(), commit.lsn),
+            (commit.log.clone(), commit.lsn.next()),
+        ] {
+            let path = RemotePath::Commit(&log, lsn).build();
+            remote
+                .store
+                .write(&path, commit.encode_to_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(remote.get_commit(&log, lsn).await,
+                Err(RemoteErr::CommitIdentityMismatch { expected, actual })
+                if expected == LogRef::new(log, lsn) && actual == commit.logref()));
+        }
     }
 }

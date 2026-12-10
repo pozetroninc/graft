@@ -6,8 +6,13 @@ use itertools::Itertools;
 use splinter_rs::Splinter;
 use thin_vec::ThinVec;
 
+use crate::LogicalErr;
 use crate::core::{
-    LogId, PageCount, PageIdx, SegmentId, commit_hash::CommitHash, logref::LogRef, lsn::LSN,
+    LogId, PageCount, PageIdx, SegmentId,
+    commit_hash::{Blake3Algorithm, CommitHash, CommitMetadata, compute_leaf_hash},
+    logref::LogRef,
+    lsn::LSN,
+    page::Page,
     pageset::PageSet,
 };
 use crate::derive_newtype_proxy;
@@ -72,6 +77,30 @@ impl LeafHashIndex {
         None
     }
 
+    pub(crate) fn verify_page(
+        &self,
+        sid: &SegmentId,
+        pageidx: PageIdx,
+        page: &Page,
+    ) -> Result<(), LogicalErr> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let expected = self
+            .get(pageidx)
+            .ok_or_else(|| LogicalErr::MissingLeafHash { sid: sid.clone(), pageidx })?;
+        let actual = compute_leaf_hash(pageidx, page);
+        if expected != actual {
+            return Err(LogicalErr::PageIntegrity {
+                sid: sid.clone(),
+                pageidx,
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns `true` if the index contains no entries.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
@@ -116,7 +145,7 @@ derive_newtype_proxy!(
         // would cause binary search to silently miss entries, bypassing
         // per-page integrity checks.
         let entry_count = proxy.len() / LEAF_HASH_ENTRY_SIZE;
-        let mut prev_pidx: Option<u32> = None;
+        let mut prev_pidx = 0;
         for i in 0..entry_count {
             let offset = i * LEAF_HASH_ENTRY_SIZE;
             let pidx = u32::from_be_bytes([
@@ -125,12 +154,10 @@ derive_newtype_proxy!(
                 proxy[offset + 2],
                 proxy[offset + 3],
             ]);
-            if let Some(prev) = prev_pidx {
-                if pidx <= prev {
-                    return Err(bilrost::DecodeErrorKind::InvalidValue);
-                }
+            if pidx <= prev_pidx {
+                return Err(bilrost::DecodeErrorKind::InvalidValue);
             }
-            prev_pidx = Some(pidx);
+            prev_pidx = pidx;
         }
         *self = LeafHashIndex { data: proxy };
         Ok(())
@@ -198,6 +225,41 @@ impl Commit {
             leaf_hashes: Default::default(),
             leaf_hashes_required: false,
         }
+    }
+
+    pub(crate) fn verify_leaf_index(&self) -> Result<(), LogicalErr> {
+        // Legacy commits have no leaf index and may use a different hash scheme.
+        if self.leaf_hashes.is_empty() {
+            return Ok(());
+        }
+        let invalid = || LogicalErr::InvalidMerkleCommit { commit: self.logref() };
+        let expected = self.commit_hash.as_ref().ok_or_else(invalid)?;
+        let segment = self.segment_idx.as_ref().ok_or_else(invalid)?;
+        let count = segment.page_count();
+        if count.to_usize() != self.leaf_hashes.len() {
+            return Err(invalid());
+        }
+        let mut hashes = Vec::with_capacity(self.leaf_hashes.len());
+        for (pageidx, (leaf_idx, hash)) in segment.pageset.iter().zip(self.leaf_hashes.iter()) {
+            if pageidx != leaf_idx {
+                return Err(invalid());
+            }
+            hashes.push(hash);
+        }
+        let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&hashes)
+            .root()
+            .ok_or_else(invalid)?;
+        let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
+        let actual = CommitHash::from_root(metadata.as_bytes(), &root);
+        if &actual != expected {
+            return Err(LogicalErr::CommitHashMismatch {
+                log: self.log.clone(),
+                lsn: self.lsn,
+                expected: expected.clone(),
+                actual,
+            });
+        }
+        Ok(())
     }
 
     pub fn with_log_id(self, log: LogId) -> Self {
@@ -456,6 +518,15 @@ mod tests {
     use test_log::test;
 
     use super::*;
+
+    #[test]
+    fn leaf_index_rejects_page_zero() {
+        use bilrost::OwnedMessage;
+        let commit = Commit::default().with_leaf_hashes(LeafHashIndex {
+            data: Bytes::from_static(&[0; LEAF_HASH_ENTRY_SIZE]),
+        });
+        assert!(Commit::decode(commit.encode_to_bytes()).is_err());
+    }
 
     #[test]
     fn test_frame_for_pageidx() {

@@ -110,7 +110,7 @@ impl Task for AutosyncTask {
                 .map(|action| async {
                     match action {
                         Subtask::Push { vid } => {
-                            RemoteCommit { vid }
+                            RemoteCommit { vid, require_leaf_hashes }
                                 .run(storage.clone(), remote.clone())
                                 .await
                         }

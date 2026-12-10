@@ -1,14 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::core::{
-    LogId, PageCount, PageIdx, VolumeId,
-    checksum::Checksum,
-    commit::Commit,
-    commit_hash::{CommitHashBuilder, compute_leaf_hash},
-    logref::LogRef,
-    lsn::LSN,
-    page::Page,
-    pageset::PageSet,
+    LogId, PageCount, PageIdx, VolumeId, checksum::Checksum, commit::Commit, logref::LogRef,
+    lsn::LSN, page::Page, pageset::PageSet,
 };
 use bytestring::ByteString;
 use tracing::Instrument;
@@ -91,37 +85,16 @@ impl Runtime {
                 .segment_idx()
                 .expect("BUG: commit claims to contain pageidx");
 
+            snapshot.check_required_leaf_hashes(&commit, self.inner.require_leaf_hashes)?;
             if let Some(page) = reader.read_page(idx.sid().clone(), pageidx)? {
-                if self.inner.require_leaf_hashes && commit.leaf_hashes.is_empty() {
-                    return Err(LogicalErr::MissingLeafHashes {
-                        log: commit.log.clone(),
-                        lsn: commit.lsn,
-                        min_lsn: LSN::FIRST,
-                    }
-                    .into());
-                }
-                if !commit.leaf_hashes.is_empty() {
-                    let expected = commit.leaf_hashes.get(pageidx).ok_or_else(|| {
-                        LogicalErr::MissingLeafHash { sid: idx.sid().clone(), pageidx }
-                    })?;
-                    let actual = compute_leaf_hash(pageidx, &page);
-                    if actual != expected {
-                        return Err(LogicalErr::PageIntegrity {
-                            sid: idx.sid().clone(),
-                            pageidx,
-                            expected,
-                            actual,
-                        }
-                        .into());
-                    }
-                }
+                commit.leaf_hashes.verify_page(idx.sid(), pageidx, &page)?;
                 return Ok(page);
             }
 
             // fallthrough to loading the page from the remote
             let range = idx
                 .frame_for_pageidx(pageidx)
-                .expect("BUG: no frame for pageidx");
+                .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
 
             // fetch the segment frame containing the page
             self.run_action(FetchSegment {
@@ -131,11 +104,10 @@ impl Runtime {
 
             // now that we've fetched the segment, read the page again using a
             // fresh storage reader
-            Ok(self
-                .storage()
+            self.storage()
                 .read()
                 .read_page(idx.sid.clone(), pageidx)?
-                .expect("BUG: page not found after fetching"))
+                .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx }.into())
         } else {
             Ok(Page::EMPTY)
         }
@@ -247,7 +219,10 @@ impl Runtime {
     }
 
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
-        self.run_action(RemoteCommit { vid })
+        self.run_action(RemoteCommit {
+            vid,
+            require_leaf_hashes: self.inner.require_leaf_hashes,
+        })
     }
 
     pub fn volume_status(&self, vid: &VolumeId) -> Result<VolumeStatus> {
@@ -334,73 +309,39 @@ impl Runtime {
     }
 
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
-        self.run_action(HydrateSnapshot { snapshot: snapshot.clone() })?;
+        self.run_action(HydrateSnapshot {
+            snapshot: snapshot.clone(),
+            require_leaf_hashes: self.inner.require_leaf_hashes,
+        })?;
 
-        // After hydration, verify commit hashes for all commits in the snapshot.
-        // This catches any tampering with the integrity chain by a compromised remote.
-        self.verify_snapshot_commit_hashes(&snapshot)?;
-        Ok(())
+        self.verify_snapshot_commit_hashes(&snapshot)
     }
 
-    /// Verifies all commit hashes in the snapshot by recomputing them from page data.
-    ///
-    /// For each commit that has a `commit_hash` and a `segment_idx`, rebuilds the
-    /// `CommitHashBuilder` from the stored pages and compares the recomputed hash
-    /// against the stored one.
+    /// Verify commit bindings and the leaf hashes of visible cached pages.
     pub fn verify_snapshot_commit_hashes(&self, snapshot: &Snapshot) -> Result<()> {
         let reader = self.storage().read();
-
-        for commit_result in reader.commits(snapshot) {
-            let commit = commit_result?;
-            let (Some(commit_hash), Some(segment_idx)) =
-                (commit.commit_hash.as_ref(), commit.segment_idx.as_ref())
-            else {
+        let mut remaining = snapshot
+            .page_count
+            .last_pageidx()
+            .map(|last| PageSet::from_range(PageIdx::FIRST..=last))
+            .unwrap_or_default();
+        for commit in reader.commits(snapshot) {
+            let commit = commit?;
+            commit.verify_leaf_index()?;
+            let Some(idx) = &commit.segment_idx else {
                 continue;
             };
-
-            // Legacy commits (created before the leaf-hash feature) have an empty
-            // LeafHashIndex and a `commit_hash` computed with the old flat hashing
-            // scheme. Recomputing them with the new Merkle-based CommitHashBuilder
-            // would always mismatch, producing a false-positive integrity error on
-            // legitimate pre-Merkle / upstream data. Per the backward-compatibility
-            // contract, the presence of leaf hashes is the format discriminator:
-            // skip the recompute for legacy commits. The TOFU boundary and
-            // `require_leaf_hashes` already govern whether such commits are allowed
-            // at all.
+            let visible = remaining.cut(&idx.pageset);
             if commit.leaf_hashes.is_empty() {
                 continue;
             }
-
-            let commit_pages = segment_idx.pageset().cardinality();
-            let mut builder = CommitHashBuilder::new(
-                commit.log.clone(),
-                commit.lsn,
-                commit.page_count,
-                commit_pages,
-            );
-
-            for pidx in segment_idx.pageset().iter() {
+            for pageidx in visible.iter() {
                 let page = reader
-                    .read_page(segment_idx.sid().clone(), pidx)?
-                    .ok_or_else(|| LogicalErr::PageNotFound {
-                        sid: segment_idx.sid().clone(),
-                        pageidx: pidx,
-                    })?;
-                builder.write_page(pidx, &page);
-            }
-
-            let recomputed = builder.build();
-            if &recomputed != commit_hash {
-                return Err(LogicalErr::CommitHashMismatch {
-                    log: commit.log.clone(),
-                    lsn: commit.lsn,
-                    expected: commit_hash.clone(),
-                    actual: recomputed,
-                }
-                .into());
+                    .read_page(idx.sid.clone(), pageidx)?
+                    .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+                commit.leaf_hashes.verify_page(&idx.sid, pageidx, &page)?;
             }
         }
-
         Ok(())
     }
 }

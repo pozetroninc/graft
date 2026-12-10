@@ -20,6 +20,7 @@ const HYDRATE_CONCURRENCY: usize = 5;
 #[derive(Debug)]
 pub struct HydrateSnapshot {
     pub snapshot: Snapshot,
+    pub require_leaf_hashes: bool,
 }
 
 impl Action for HydrateSnapshot {
@@ -32,6 +33,8 @@ impl Action for HydrateSnapshot {
         let mut leaf_hash_map: HashMap<SegmentId, LeafHashIndex> = HashMap::new();
         let mut commits = reader.commits(&self.snapshot);
         while let Some(commit) = commits.try_next()? {
+            self.snapshot
+                .check_required_leaf_hashes(&commit, self.require_leaf_hashes)?;
             if !commit.leaf_hashes.is_empty() {
                 if let Some(idx) = &commit.segment_idx {
                     leaf_hash_map.insert(idx.sid.clone(), commit.leaf_hashes.clone());

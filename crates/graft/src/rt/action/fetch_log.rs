@@ -87,6 +87,7 @@ impl Action for FetchLog {
                     .copied()
                     .filter(|lsn| !seen_lsns.contains(lsn)),
             );
+            commit.verify_leaf_index()?;
             batch.write_commit(commit);
         }
 
@@ -116,6 +117,7 @@ impl Action for FetchLog {
                     leaf_hash_min = Some(commit.lsn);
                 }
 
+                commit.verify_leaf_index()?;
                 batch.write_commit(commit);
             }
         }

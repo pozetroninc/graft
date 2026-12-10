@@ -67,6 +67,11 @@ pub enum LogicalErr {
     )]
     MissingLeafHash { sid: SegmentId, pageidx: PageIdx },
 
+    #[error(
+        "Invalid Merkle commit {commit}: expected a commit hash and matching leaf and segment indexes"
+    )]
+    InvalidMerkleCommit { commit: crate::core::logref::LogRef },
+
     #[error("Commit hash mismatch on log {log} at LSN {lsn}: expected {expected}, got {actual}")]
     CommitHashMismatch {
         log: LogId,

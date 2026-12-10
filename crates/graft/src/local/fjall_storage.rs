@@ -361,7 +361,7 @@ impl<'a> ReadGuard<'a> {
                 LSN::FIRST..=latest.lsn
             };
 
-            let mut snapshot = Snapshot::new(volume.local, local_lsns, latest.page_count);
+            let mut snapshot = Snapshot::new_local(volume.local, local_lsns, latest.page_count);
             if let Some(lsn) = remote_lsn {
                 snapshot.append(volume.remote, LSN::FIRST..=lsn);
             }

@@ -124,6 +124,16 @@ impl CommitHash {
         }
     }
 
+    pub(crate) fn from_root(metadata: &[u8], root: &[u8; 32]) -> Self {
+        let mut final_hasher = blake3::Hasher::new();
+        final_hasher.update(metadata);
+        final_hasher.update(root);
+        let hash = final_hasher.finalize();
+        let mut bytes = *hash.as_bytes();
+        bytes[0] = CommitHashPrefix::Value as u8;
+        zerocopy::try_transmute!(bytes).expect("prefix byte manually set")
+    }
+
     /// Encodes the `CommitHash` to base58 and returns it as a string
     #[inline]
     pub fn pretty(&self) -> String {
@@ -271,14 +281,7 @@ impl CommitHashBuilder {
             tree.root().expect("non-empty tree must have root")
         };
 
-        let mut final_hasher = blake3::Hasher::new();
-        final_hasher.update(&self.metadata_bytes);
-        final_hasher.update(&merkle_root);
-        let hash = final_hasher.finalize();
-        let mut bytes = *hash.as_bytes();
-        bytes[0] = CommitHashPrefix::Value as u8;
-        let commit_hash: CommitHash =
-            zerocopy::try_transmute!(bytes).expect("prefix byte manually set");
+        let commit_hash = CommitHash::from_root(&self.metadata_bytes, &merkle_root);
 
         (
             commit_hash,

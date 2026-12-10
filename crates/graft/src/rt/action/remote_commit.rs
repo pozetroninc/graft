@@ -26,13 +26,14 @@ use crate::{
 #[derive(Debug)]
 pub struct RemoteCommit {
     pub vid: VolumeId,
+    pub require_leaf_hashes: bool,
 }
 
 impl Action for RemoteCommit {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
         // first, check if we need to recover from a pending commit
         // we do this *before* plan since this may modify storage
-        attempt_recovery(&storage, &remote, &self.vid).await?;
+        attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await?;
 
         let Some(plan) = plan_commit(&storage, &self.vid)? else {
             // nothing to commit
@@ -142,7 +143,7 @@ impl Action for RemoteCommit {
                 // The commit already exists on the remote. This could be because:
                 // 1. Someone (including us) pushed the same commit (idempotency)
                 // 2. Someone (including us) pushed a DIFFERENT commit (divergence)
-                attempt_recovery(&storage, &remote, &self.vid).await
+                attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await
             }
             Err(err) => {
                 // if any other error occurs, we leave the pending_commit in place and fail the job.
@@ -322,6 +323,7 @@ async fn attempt_recovery(
     storage: &Arc<FjallStorage>,
     remote: &Arc<Remote>,
     vid: &VolumeId,
+    require_leaf_hashes: bool,
 ) -> Result<(), GraftErr> {
     let reader = storage.read();
     let volume = reader.volume(vid)?;
@@ -339,7 +341,11 @@ async fn attempt_recovery(
         FetchLog {
             log: volume.remote.clone(),
             max_lsn: None,
-            leaf_hash_min_lsn: volume.leaf_hash_min_lsn,
+            leaf_hash_min_lsn: if require_leaf_hashes {
+                Some(LSN::FIRST)
+            } else {
+                volume.leaf_hash_min_lsn
+            },
         }
         .run(storage.clone(), remote.clone())
         .await?;

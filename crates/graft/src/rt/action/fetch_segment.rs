@@ -3,12 +3,11 @@ use std::sync::Arc;
 
 use crate::core::commit::LeafHashIndex;
 use crate::core::commit::SegmentRangeRef;
-use crate::core::commit_hash::compute_leaf_hash;
 
 use crate::{
     LogicalErr,
     local::fjall_storage::FjallStorage,
-    remote::{Remote, segment::segment_frame_iter},
+    remote::{Remote, RemoteErr, segment::segment_frame_iter},
     rt::action::{Action, Result},
 };
 
@@ -24,31 +23,58 @@ impl Action for FetchSegment {
         let bytes = remote
             .get_segment_range(&self.range.sid, self.range.bytes)
             .await?;
-        let pageidxs = self.range.pageset.iter();
-        let pages = segment_frame_iter(&bytes);
+        let mut pages = segment_frame_iter(&bytes);
         let mut batch = storage.batch();
-        for (pageidx, page) in pageidxs.zip(pages) {
-            if !self.leaf_hashes.is_empty() {
-                let expected = self.leaf_hashes.get(pageidx).ok_or_else(|| {
-                    LogicalErr::MissingLeafHash {
-                        sid: self.range.sid.clone(),
-                        pageidx,
-                    }
-                })?;
-                let actual = compute_leaf_hash(pageidx, &page);
-                if actual != expected {
-                    return Err(LogicalErr::PageIntegrity {
-                        sid: self.range.sid.clone(),
-                        pageidx,
-                        expected,
-                        actual,
-                    }
-                    .into());
-                }
-            }
+        for pageidx in self.range.pageset.iter() {
+            let page = pages
+                .next()
+                .transpose()
+                .map_err(|source| RemoteErr::InvalidSegment {
+                    sid: self.range.sid.clone(),
+                    source,
+                })?
+                .ok_or_else(|| LogicalErr::PageNotFound { sid: self.range.sid.clone(), pageidx })?;
+            self.leaf_hashes
+                .verify_page(&self.range.sid, pageidx, &page)?;
             batch.write_page(self.range.sid.clone(), pageidx, page);
         }
         batch.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::{PageIdx, SegmentId, page::Page, pageset::PageSet},
+        remote::{RemoteConfig, segment::SegmentBuilder},
+    };
+
+    #[tokio::test]
+    async fn short_frame_leaves_cache_empty() {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let sid = SegmentId::random();
+        let mut segment = SegmentBuilder::new();
+        segment.write(PageIdx::FIRST, &Page::EMPTY);
+        let (frames, chunks) = segment.finish();
+        remote.put_segment(&sid, chunks).await.unwrap();
+        let range = SegmentRangeRef {
+            sid: sid.clone(),
+            bytes: 0..frames[0].frame_size(),
+            pageset: PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST.saturating_next()),
+        };
+        let result = FetchSegment {
+            range,
+            leaf_hashes: LeafHashIndex::default(),
+        }
+        .run(storage.clone(), remote)
+        .await;
+        assert!(
+            matches!(result, Err(crate::GraftErr::Logical(LogicalErr::PageNotFound { pageidx, .. }))
+            if pageidx == PageIdx::FIRST.saturating_next())
+        );
+        assert!(!storage.read().has_page(sid, PageIdx::FIRST).unwrap());
     }
 }

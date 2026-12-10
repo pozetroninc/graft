@@ -294,3 +294,28 @@ fn test_sqlite_query_only_fetches_needed_pages() {
         0
     );
 }
+
+#[test]
+fn audit_after_overwrite() -> anyhow::Result<()> {
+    graft_test::ensure_test_env();
+    let log = LogId::random();
+    let mut writer = GraftTestRuntime::with_memory_remote();
+    let db = writer.open_sqlite("main", Some(log.clone()));
+    db.execute_batch("CREATE TABLE counter(v INTEGER); INSERT INTO counter VALUES (1);")?;
+    db.graft_pragma("push")?;
+    // Change both the table page and page 1 so the replica needs no frame from the first push.
+    db.execute_batch("UPDATE counter SET v = 2; PRAGMA user_version = 2;")?;
+    db.graft_pragma("push")?;
+
+    let mut reader = writer.spawn_peer();
+    let replica = reader.open_sqlite("main", Some(log));
+    replica.graft_pragma("pull")?;
+    let value: u32 = replica.query_row("SELECT v FROM counter", [], |row| row.get(0))?;
+    assert_eq!(value, 2);
+    let audit: String = replica.query_row("PRAGMA graft_audit", [], |row| row.get(0))?;
+    assert!(audit.contains("Checksum:"), "{audit}");
+
+    reader.shutdown().unwrap();
+    writer.shutdown().unwrap();
+    Ok(())
+}
