@@ -222,7 +222,12 @@ impl FjallStorage {
         let mut batch = self.batch();
         for commit in commits {
             lsn = lsn.checked_prev().unwrap();
-            batch.write_commit(commit.with_log_id(volume.local.clone()).with_lsn(lsn));
+            // The commit hash covers the log and LSN, so it is rebuilt for the
+            // fork. A rebound Merkle commit is a checked binding and is stored
+            // like a fetched one.
+            let commit = commit.rebind(volume.local.clone(), lsn)?;
+            let verified = !commit.leaf_hashes.is_empty();
+            batch.store_commit(commit, verified);
         }
         batch.write_volume(volume.clone());
         batch.commit()?;
@@ -743,8 +748,8 @@ impl<'a> WriteBatch<'a> {
         self.store_commit(commit, false);
     }
 
-    // Only split a binding checked at fetch or built for a successful push.
-    // Forks may have reassigned the original log and LSN.
+    // Only split a binding checked at fetch, built for a successful push, or
+    // rebound for a fork.
     fn store_commit(&mut self, mut commit: Commit, verified: bool) {
         // keep the checkpoint index up to date
         for &checkpoint in commit.checkpoints() {

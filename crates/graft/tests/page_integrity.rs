@@ -740,3 +740,102 @@ fn raw_leaf_root_commit_hash_rejected_at_fetch() {
             .is_none()
     );
 }
+
+/// A fork copies commits under a new log and LSN. The commit hash covers both,
+/// so the fork must carry hashes for its own identity.
+#[test]
+fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(true);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x22), (3, 0x55)]);
+    push_pages(&writer, &volume, &[(2, 0x33)]);
+    // A page-count-only commit.
+    let mut w = writer.volume_writer(volume.vid.clone()).unwrap();
+    w.soft_truncate(PageCount::new(2)).unwrap();
+    w.commit().unwrap();
+    writer.volume_push(volume.vid.clone()).unwrap();
+
+    let source = writer.volume_snapshot(&volume.vid).unwrap();
+    let fork = writer.volume_from_snapshot(&source).unwrap();
+    let snapshot = writer.volume_snapshot(&fork.vid).unwrap();
+
+    // Every Merkle commit was rebound to the fork's log.
+    let mut merkle = 0;
+    for lsn in 1..=3 {
+        let commit = writer.get_commit(&fork.local, LSN::new(lsn)).unwrap();
+        let Some(commit) = commit else { continue };
+        let original = writer.get_commit(&fixture.log, commit.lsn).unwrap();
+        if !commit.leaf_hashes.is_empty() {
+            merkle += 1;
+            assert_ne!(
+                commit.commit_hash,
+                original.and_then(|c| c.commit_hash),
+                "the fork kept a hash bound to the source log"
+            );
+        }
+    }
+    assert_eq!(merkle, 2);
+    // The page-count-only commit is bound to the fork's identity as well.
+    let newest = snapshot.head().unwrap().1;
+    let empty = writer.get_commit(&fork.local, newest).unwrap().unwrap();
+    assert!(empty.leaf_hashes.is_empty());
+    assert_eq!(
+        empty.commit_hash,
+        Some(
+            CommitHashBuilder::new(
+                fork.local.clone(),
+                newest,
+                empty.page_count,
+                PageCount::ZERO
+            )
+            .build()
+        )
+    );
+
+    writer.snapshot_hydrate(snapshot.clone()).unwrap();
+    writer.verify_snapshot_commit_hashes(&snapshot).unwrap();
+    let reader = writer.volume_reader(fork.vid.clone()).unwrap();
+    assert_eq!(
+        reader.read_page(PageIdx::FIRST).unwrap(),
+        Page::test_filled(0x11)
+    );
+    assert_eq!(
+        reader.read_page(PageIdx::try_new(2).unwrap()).unwrap(),
+        Page::test_filled(0x33)
+    );
+
+    // The fork pushes to its own remote log, and a fresh strict client can
+    // pull and hydrate it.
+    writer.volume_push(fork.vid.clone()).unwrap();
+    let peer = fixture.runtime(Arc::new(FjallStorage::open_temporary().unwrap()), true);
+    let pulled = peer
+        .volume_open(None, None, Some(fork.remote))
+        .unwrap();
+    peer.volume_pull(pulled.vid.clone()).unwrap();
+    let pulled_snapshot = peer.volume_snapshot(&pulled.vid).unwrap();
+    peer.snapshot_hydrate(pulled_snapshot.clone()).unwrap();
+    peer.verify_snapshot_commit_hashes(&pulled_snapshot)
+        .unwrap();
+    assert_eq!(
+        peer.volume_reader(pulled.vid)
+            .unwrap()
+            .read_page(PageIdx::try_new(2).unwrap())
+            .unwrap(),
+        Page::test_filled(0x33)
+    );
+
+    assert!(
+        writer
+            .storage_for_test()
+            .corrupt_page(reader.snapshot(), PageIdx::FIRST, Page::test_filled(0x44))
+            .unwrap()
+    );
+    assert!(matches!(
+        reader.read_page(PageIdx::FIRST),
+        Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
+    ));
+    assert!(matches!(
+        writer.verify_snapshot_commit_hashes(&snapshot),
+        Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
+    ));
+}

@@ -271,16 +271,19 @@ impl Commit {
                 min_lsn,
             });
         }
-        let actual =
-            CommitHashBuilder::new(self.log.clone(), self.lsn, self.page_count, PageCount::ZERO)
-                .build();
-        self.check_hash(actual)
+        self.check_hash(self.empty_merkle_hash())
     }
 
     pub(crate) fn verify_leaf_index(&self, min_lsn: Option<LSN>) -> Result<(), LogicalErr> {
         if self.leaf_hashes.is_empty() {
             return self.check_required_leaf_hashes(min_lsn);
         }
+        self.check_hash(self.merkle_hash()?)
+    }
+
+    /// Computes the Merkle commit hash for this commit's identity from its
+    /// leaf index, after checking that the index matches the segment.
+    fn merkle_hash(&self) -> Result<CommitHash, LogicalErr> {
         let invalid = || LogicalErr::InvalidMerkleCommit { commit: self.logref() };
         let segment = self.nonempty_segment().ok_or_else(invalid)?;
         let count = segment.page_count();
@@ -306,8 +309,37 @@ impl Commit {
             .root()
             .ok_or_else(invalid)?;
         let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
-        let actual = CommitHash::from_root(metadata.as_bytes(), &root);
-        self.check_hash(actual)
+        Ok(CommitHash::from_root(metadata.as_bytes(), &root))
+    }
+
+    fn empty_merkle_hash(&self) -> CommitHash {
+        CommitHashBuilder::new(self.log.clone(), self.lsn, self.page_count, PageCount::ZERO).build()
+    }
+
+    /// Moves this commit to a new log and LSN, as a fork does.
+    ///
+    /// The commit hash covers the log and LSN, so a Merkle commit gets a new
+    /// hash for its new identity. The leaf hashes do not depend on the
+    /// identity and are kept. The commit is checked under its current identity
+    /// first, so an invalid binding is never carried over. A commit without a
+    /// Merkle binding (local or legacy) only changes its log and LSN.
+    pub(crate) fn rebind(mut self, log: LogId, lsn: LSN) -> Result<Self, LogicalErr> {
+        if !self.leaf_hashes.is_empty() {
+            self.check_hash(self.merkle_hash()?)?;
+            self.log = log;
+            self.lsn = lsn;
+            self.commit_hash = Some(self.merkle_hash()?);
+        } else if self.nonempty_segment().is_none()
+            && self.commit_hash == Some(self.empty_merkle_hash())
+        {
+            self.log = log;
+            self.lsn = lsn;
+            self.commit_hash = Some(self.empty_merkle_hash());
+        } else {
+            self.log = log;
+            self.lsn = lsn;
+        }
+        Ok(self)
     }
 
     fn check_hash(&self, actual: CommitHash) -> Result<(), LogicalErr> {

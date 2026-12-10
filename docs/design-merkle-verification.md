@@ -194,6 +194,15 @@ A full `graft_audit` reconstructs each indexed commit, verifies its root and
 metadata, and checks its visible cached pages. Overwritten and truncated page
 bytes can be absent from the cache.
 
+### Forks
+
+Forking a snapshot copies its commits into a new local log with new LSNs. The
+`CommitHash` covers the log ID and LSN, so each Merkle commit is checked under
+its original identity and then given a new `CommitHash` for its identity in
+the fork. Leaf hashes do not depend on the log or LSN and are copied as they
+are, so no page is rehashed. Hydration and audit then treat the fork like any
+other log.
+
 ## Trust Boundary
 
 ### Trust-on-First-Use (TOFU)
