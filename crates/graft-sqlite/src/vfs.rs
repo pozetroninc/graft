@@ -73,21 +73,24 @@ impl ErrCtx {
     fn map_graft_err(err: &GraftErr) -> SqliteErr {
         match err {
             GraftErr::Storage(_) => SQLITE_IOERR,
+            GraftErr::Remote(err) if err.is_invalid_data() => vars::SQLITE_IOERR_DATA,
             GraftErr::Remote(_) => SQLITE_IOERR,
             GraftErr::Logical(err) => match err {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
-                | LogicalErr::VolumeRemoteMismatch { .. }
-                | LogicalErr::PageIntegrity { .. }
+                | LogicalErr::VolumeRemoteMismatch { .. } => SQLITE_INTERNAL,
+                // Data that failed verification is an I/O data error, as with
+                // SQLite's own checksum VFS. It is not an engine malfunction.
+                LogicalErr::PageIntegrity { .. }
                 | LogicalErr::MissingLeafHashes { .. }
                 | LogicalErr::MissingLeafHash { .. }
                 | LogicalErr::InvalidMerkleCommit { .. }
                 | LogicalErr::StoredCommitMismatch { .. }
                 | LogicalErr::InvalidCheckpoint { .. }
-                | LogicalErr::CommitHashMismatch { .. }
-                | LogicalErr::PageNotFound { .. } => SQLITE_INTERNAL,
+                | LogicalErr::CommitHashMismatch { .. } => vars::SQLITE_IOERR_DATA,
+                LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
             },
         }
     }

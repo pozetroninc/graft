@@ -39,6 +39,18 @@ impl Action for FetchSegment {
                 .verify_page(&reader, &self.range.sid, pageidx, &page)?;
             batch.write_page(self.range.sid.clone(), pageidx, page);
         }
+        // The range holds exactly the expected pages. Anything after them is
+        // a malformed segment, even though the expected pages verified.
+        if pages.next().is_some() {
+            return Err(RemoteErr::InvalidSegment {
+                sid: self.range.sid.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "data after the expected pages",
+                ),
+            }
+            .into());
+        }
         batch.commit()?;
         Ok(())
     }
@@ -75,6 +87,38 @@ mod tests {
         assert!(
             matches!(result, Err(crate::GraftErr::Logical(LogicalErr::PageNotFound { pageidx, .. }))
             if pageidx == PageIdx::FIRST.saturating_next())
+        );
+        assert!(!storage.read().has_page(sid, PageIdx::FIRST).unwrap());
+    }
+
+    #[tokio::test]
+    async fn data_after_expected_pages_is_rejected() {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let sid = SegmentId::random();
+        let mut segment = SegmentBuilder::new();
+        segment.write(PageIdx::FIRST, &Page::EMPTY);
+        segment.write(PageIdx::FIRST.saturating_next(), &Page::EMPTY);
+        let (frames, chunks) = segment.finish();
+        remote.put_segment(&sid, chunks).await.unwrap();
+        // The range claims one page but its bytes hold two.
+        let range = SegmentRangeRef {
+            sid: sid.clone(),
+            bytes: 0..frames[0].frame_size(),
+            pageset: PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST),
+        };
+        let result = FetchSegment {
+            range,
+            leaf_hashes: PageHashes::Inline(Default::default()),
+        }
+        .run(storage.clone(), remote)
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::GraftErr::Remote(RemoteErr::InvalidSegment { .. }))
+            ),
+            "{result:?}"
         );
         assert!(!storage.read().has_page(sid, PageIdx::FIRST).unwrap());
     }

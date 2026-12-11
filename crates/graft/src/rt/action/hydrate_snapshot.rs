@@ -5,7 +5,7 @@ use itertools::Itertools;
 
 use crate::{
     GraftErr, LogicalErr,
-    core::{PageIdx, commit::SegmentRangeRef, lsn::LSN, pageset::PageSet},
+    core::{PageIdx, commit::SegmentRangeRef, pageset::PageSet},
     local::fjall_storage::FjallStorage,
     remote::Remote,
     rt::action::{Action, fetch_segment::FetchSegment},
@@ -37,18 +37,11 @@ impl Action for HydrateSnapshot {
             if !stored.verified {
                 // Old inline indexes may predate fetch-time validation. A
                 // strict reader may also be opening an existing permissive store.
-                if self.snapshot.is_local_log(&commit.log) {
-                    if !commit.leaf_hashes.is_empty() {
-                        commit.verify_leaf_index(None)?;
-                    }
-                } else {
-                    let required = if self.require_leaf_hashes {
-                        Some(LSN::FIRST)
-                    } else {
-                        reader.log_boundary(&commit.log)?
-                    };
-                    commit.verify_leaf_index(required)?;
-                }
+                commit.verify_leaf_index(reader.required_from(
+                    &self.snapshot,
+                    &commit.log,
+                    self.require_leaf_hashes,
+                )?)?;
             }
             let Some(idx) = commit.nonempty_segment() else {
                 continue;

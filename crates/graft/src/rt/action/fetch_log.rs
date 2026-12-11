@@ -34,34 +34,51 @@ impl Action for FetchLog {
         tracing::debug!(log = ?self.log, lsns = %lsns.to_string(), "fetching log");
 
         let mut fetched = Vec::new();
-        let mut checkpoints = BTreeSet::new();
-        let mut commits = remote.stream_commits_ordered(&self.log, lsns.iter());
-        while let Some(commit) = commits.try_next().await? {
-            for &lsn in commit.checkpoints() {
-                if lsn > commit.lsn {
-                    return Err(LogicalErr::InvalidCheckpoint {
-                        checkpoint: LogRef::new(self.log.clone(), lsn),
+        let collected: Result<()> = async {
+            let mut checkpoints = BTreeSet::new();
+            let mut commits = remote.stream_commits_ordered(&self.log, lsns.iter());
+            while let Some(commit) = commits.try_next().await? {
+                for &lsn in commit.checkpoints() {
+                    if lsn > commit.lsn {
+                        return Err(LogicalErr::InvalidCheckpoint {
+                            checkpoint: LogRef::new(self.log.clone(), lsn),
+                        }
+                        .into());
                     }
-                    .into());
+                    // The main stream already retrieved every LSN from start to this commit.
+                    if lsn < start {
+                        checkpoints.insert(lsn);
+                    }
                 }
-                // The main stream already retrieved every LSN from start to this commit.
-                if lsn < start {
-                    checkpoints.insert(lsn);
-                }
+                fetched.push(commit);
             }
-            fetched.push(commit);
-        }
 
-        let mut commits = remote.stream_commits_ordered(&self.log, checkpoints.iter().copied());
-        for &lsn in &checkpoints {
-            let commit =
-                commits
-                    .try_next()
-                    .await?
-                    .ok_or_else(|| LogicalErr::InvalidCheckpoint {
-                        checkpoint: LogRef::new(self.log.clone(), lsn),
-                    })?;
-            fetched.push(commit);
+            let mut commits = remote.stream_commits_ordered(&self.log, checkpoints.iter().copied());
+            for &lsn in &checkpoints {
+                let commit =
+                    commits
+                        .try_next()
+                        .await?
+                        .ok_or_else(|| LogicalErr::InvalidCheckpoint {
+                            checkpoint: LogRef::new(self.log.clone(), lsn),
+                        })?;
+                fetched.push(commit);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = collected {
+            // The fetch failed before anything could be stored. A binding
+            // that checked out earlier in it has still been observed, so the
+            // log keeps that boundary.
+            if let Err(boundary_err) = storage.read_write().record_verified_boundary(
+                &self.log,
+                &fetched,
+                self.leaf_hash_min_lsn,
+            ) {
+                tracing::warn!(?boundary_err, "failed to record the observed boundary");
+            }
+            return Err(err);
         }
 
         // Take the write lock only after network I/O. A concurrent push or

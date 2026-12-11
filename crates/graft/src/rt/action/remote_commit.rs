@@ -16,7 +16,7 @@ use tryiter::TryIteratorExt;
 use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::FjallStorage,
-    remote::{Remote, segment::SegmentBuilder},
+    remote::{Remote, RemoteErr, segment::SegmentBuilder},
     rt::action::{Action, FetchLog},
     snapshot::Snapshot,
     volume::PendingCommit,
@@ -31,6 +31,10 @@ pub struct RemoteCommit {
 
 impl Action for RemoteCommit {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
+        // One push or pull at a time per volume.
+        let sync_lock = storage.volume_sync_lock(&self.vid);
+        let _sync_guard = sync_lock.lock().await;
+
         // first, check if we need to recover from a pending commit
         // we do this *before* plan since this may modify storage
         attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await?;
@@ -46,7 +50,8 @@ impl Action for RemoteCommit {
         let (commit_hash, leaf_hashes, segment_idx, segment_chunks) = {
             let plan = plan.clone();
             let storage = storage.clone();
-            spawn_blocking(move || build_segment(storage, plan))
+            let limit = remote.segment_size_limit();
+            spawn_blocking(move || build_segment(storage, plan, limit))
                 .await
                 .expect("build_segment task failed")?
         };
@@ -78,6 +83,8 @@ impl Action for RemoteCommit {
         // pending_commit on the Volume
         storage.read_write().remote_commit_prepare(
             &self.vid,
+            &plan.local,
+            plan.commit_ref.log(),
             PendingCommit {
                 local: *plan.lsns.end(),
                 commit: plan.commit_ref.lsn,
@@ -185,11 +192,12 @@ fn plan_commit(storage: &FjallStorage, vid: &VolumeId) -> Result<Option<CommitPl
         .expect("BUG: no page count for commit");
 
     let Some(sync) = volume.sync() else {
-        // this is the first time we are pushing this volume to the remote
-        assert_eq!(
-            latest_remote, None,
-            "BUG: latest_remote exists, but no sync point in Volume"
-        );
+        // this is the first time we are pushing this volume to the remote.
+        // Another volume may have fetched this log since this one opened, in
+        // which case the remote already has commits this volume never saw.
+        if latest_remote.is_some() {
+            return Err(LogicalErr::VolumeDiverged(volume.vid).into());
+        }
         return Ok(Some(CommitPlan {
             local: volume.local.clone(),
             lsns: LSN::FIRST..=latest_local,
@@ -226,6 +234,7 @@ fn plan_commit(storage: &FjallStorage, vid: &VolumeId) -> Result<Option<CommitPl
 fn build_segment(
     storage: Arc<FjallStorage>,
     plan: CommitPlan,
+    size_limit: Option<u64>,
 ) -> Result<(CommitHash, LeafHashIndex, SegmentIdx, Vec<Bytes>), GraftErr> {
     let reader = storage.read();
 
@@ -238,8 +247,19 @@ fn build_segment(
     let page_count = plan.page_count;
     let mut pages = BTreeMap::new();
     let mut pageset = Splinter::default();
-    let mut commits = reader.commits(&snapshot);
-    while let Some(commit) = commits.try_next()? {
+    let mut commits = reader.commit_headers(&snapshot);
+    while let Some(stored) = commits.try_next()? {
+        // A forked commit carries the leaf hashes of its source. Its pages
+        // are checked against them before they are hashed again for the
+        // remote, so changed bytes never receive a fresh commitment.
+        // An unverified row was stored without a checked binding. Any
+        // binding it claims must hold before its leaves are relied on.
+        // Ordinary local commits claim none.
+        if !stored.verified {
+            stored.header.verify_leaf_index(None)?;
+        }
+        let hashes = stored.has_leaf_hashes().then(|| stored.page_hashes());
+        let commit = stored.header;
         if let Some(idx) = commit.segment_idx {
             let mut commit_pages = idx.pageset;
 
@@ -258,8 +278,13 @@ fn build_segment(
                     plan.page_count.contains(pageidx),
                     "BUG: page is out of range for volume"
                 );
-                let page = reader.read_page(idx.sid.clone(), pageidx)?;
-                pages.insert(pageidx, page.expect("BUG: missing page"));
+                let page = reader
+                    .read_page(idx.sid.clone(), pageidx)?
+                    .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+                if let Some(hashes) = &hashes {
+                    hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
+                }
+                pages.insert(pageidx, page);
             }
             // update the pageset accordingly
             pageset |= outstanding;
@@ -280,6 +305,17 @@ fn build_segment(
         pages.len(),
         "BUG: pageset cardinality doesn't match number of pages in segment"
     );
+
+    // The commit carries 36 bytes of leaf index per page. Refuse a push
+    // whose commit would exceed the size limit before uploading anything.
+    let index_bytes = (pages.len() as u64).saturating_mul(36);
+    if index_bytes.saturating_add(1024 * 1024) > crate::remote::MAX_COMMIT_BYTES {
+        return Err(RemoteErr::CommitTooLarge {
+            commit: plan.commit_ref,
+            limit: crate::remote::MAX_COMMIT_BYTES,
+        }
+        .into());
+    }
 
     let mut segment_builder = SegmentBuilder::new();
     let mut commithash_builder = CommitHashBuilder::new(
@@ -311,6 +347,16 @@ fn build_segment(
 
     let (commit_hash, leaf_hashes) = commithash_builder.build_with_leaf_hashes();
     let (frames, chunks) = segment_builder.finish();
+    // Refuse an oversized segment before caching its pages, so a push that
+    // can never succeed does not leave a copy behind on every attempt.
+    let size = chunks
+        .iter()
+        .fold(0u64, |n, chunk| n.saturating_add(chunk.len() as u64));
+    if let Some(limit) = size_limit
+        && size > limit
+    {
+        return Err(RemoteErr::SegmentTooLarge { sid, size, limit }.into());
+    }
     let idx = SegmentIdx::new(sid, pageset.into()).with_frames(frames);
 
     batch.commit()?;

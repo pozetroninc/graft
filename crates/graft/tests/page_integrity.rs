@@ -632,7 +632,16 @@ fn relabel_second_commit(fixture: &Fixture, writer: &Runtime, to: u32) -> Commit
         .clone()
         .with_segment_idx(Some(
             SegmentIdx::new(seg.sid().clone(), PageSet::from_range(to..=to))
-                .with_frames(seg.frames.clone()),
+                // Keep the frame index consistent with the moved page, so the
+                // commit is structurally valid and only its binding is wrong.
+                .with_frames(
+                    seg.frames
+                        .iter()
+                        .map(|frame| {
+                            graft::core::commit::SegmentFrameIdx::new(frame.frame_size(), to)
+                        })
+                        .collect(),
+                ),
         ))
         .with_leaf_hashes(LeafHashIndex::new(&[(to, leaf)]));
     assert_eq!(relabelled.commit_hash, genuine.commit_hash);
@@ -836,4 +845,297 @@ fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
         writer.verify_snapshot_commit_hashes(&snapshot),
         Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
     ));
+}
+
+/// Pushing a fork hashes its pages again for the new remote log. The pages
+/// must first match the leaf hashes carried over from the source.
+#[test]
+fn fork_push_rejects_changed_cached_page() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(true);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x22)]);
+    let source = writer.volume_snapshot(&volume.vid).unwrap();
+    let fork = writer.volume_from_snapshot(&source).unwrap();
+    let snapshot = writer.volume_snapshot(&fork.vid).unwrap();
+    assert!(
+        writer
+            .storage_for_test()
+            .corrupt_page(&snapshot, PageIdx::FIRST, Page::test_filled(0x44))
+            .unwrap()
+    );
+    let result = writer.volume_push(fork.vid.clone());
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
+        ),
+        "{result:?}"
+    );
+    // Nothing was published for the fork.
+    assert!(
+        fixture
+            .tokio
+            .block_on(fixture.remote.get_commit(&fork.remote, LSN::FIRST))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Legacy history cached by a permissive runtime, opened by a strict one.
+fn permissive_legacy_store(fixture: &Fixture) -> (Arc<FjallStorage>, Volume) {
+    fixture.publish_legacy_commit();
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let permissive = fixture.runtime(storage.clone(), false);
+    let volume = permissive
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    permissive.volume_pull(volume.vid.clone()).unwrap();
+    let snapshot = permissive.volume_snapshot(&volume.vid).unwrap();
+    permissive.snapshot_hydrate(snapshot.clone()).unwrap();
+    // The permissive runtime accepts its own history.
+    permissive.verify_snapshot_commit_hashes(&snapshot).unwrap();
+    permissive.volume_from_snapshot(&snapshot).unwrap();
+    (storage, volume)
+}
+
+#[test]
+fn strict_audit_rejects_cached_legacy_pages() {
+    let fixture = Fixture::new();
+    let (storage, volume) = permissive_legacy_store(&fixture);
+    let strict = fixture.runtime(storage, true);
+    let snapshot = strict.volume_snapshot(&volume.vid).unwrap();
+    let result = strict.verify_snapshot_commit_hashes(&snapshot);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn strict_fork_rejects_cached_legacy_history() {
+    let fixture = Fixture::new();
+    let (storage, volume) = permissive_legacy_store(&fixture);
+    let strict = fixture.runtime(storage, true);
+    let snapshot = strict.volume_snapshot(&volume.vid).unwrap();
+    let result = strict.volume_from_snapshot(&snapshot);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+        ),
+        "{result:?}"
+    );
+}
+
+/// Older commits can hold pages beyond a later, smaller page count. A reader
+/// of the smaller snapshot gets an empty page, as the writer does.
+#[test]
+fn read_beyond_page_count_after_shrink_is_empty() {
+    let fixture = Fixture::new();
+    let (runtime, volume) = fixture.peer(true);
+    push_pages(&runtime, &volume, &[(1, 0x11), (2, 0x22), (3, 0x33)]);
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer.soft_truncate(PageCount::new(2)).unwrap();
+    writer.commit().unwrap();
+    runtime.volume_push(volume.vid.clone()).unwrap();
+
+    let third = PageIdx::try_new(3).unwrap();
+    let reader = runtime.volume_reader(volume.vid.clone()).unwrap();
+    assert_eq!(reader.read_page(third).unwrap(), Page::EMPTY);
+
+    // A fresh peer must not download the hidden page either.
+    let (peer, pulled) = fixture.peer(true);
+    peer.volume_pull(pulled.vid.clone()).unwrap();
+    let reader = peer.volume_reader(pulled.vid).unwrap();
+    assert_eq!(reader.read_page(third).unwrap(), Page::EMPTY);
+    assert_eq!(
+        reader.read_page(PageIdx::try_new(2).unwrap()).unwrap(),
+        Page::test_filled(0x22)
+    );
+}
+
+/// A remote commit whose frame index does not cover its page set is refused
+/// when it is read, before any verification or storage.
+#[test]
+fn remote_commit_with_inconsistent_frames_is_rejected() {
+    use graft::{core::commit::SegmentIdx, remote::RemoteErr};
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x22)]);
+    let genuine = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let seg = genuine.segment_idx().unwrap();
+    let no_frames = genuine.clone().with_segment_idx(Some(SegmentIdx::new(
+        seg.sid().clone(),
+        seg.pageset().clone(),
+    )));
+    fixture.replace(&no_frames);
+
+    let (reader, volume) = fixture.peer(false);
+    let result = reader.volume_pull(volume.vid);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Remote(RemoteErr::InvalidCommit { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(
+        reader
+            .get_commit(&fixture.log, LSN::FIRST)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A fetch is rejected as a whole, but a Merkle binding that verified earlier
+/// in it has been observed. The log keeps that boundary, so a later fetch
+/// cannot accept a commit without a binding at that LSN.
+#[test]
+fn rejected_fetch_keeps_the_verified_boundary() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    let first = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let second = writer
+        .get_commit(&fixture.log, LSN::FIRST.next())
+        .unwrap()
+        .unwrap();
+
+    // LSN 1 is genuine; LSN 2 has a leaf moved to another page.
+    fixture.replace(&relabel_second_commit(&fixture, &writer, 1));
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let reader = fixture.runtime(storage, false);
+    let volume = reader
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    assert!(reader.volume_pull(volume.vid.clone()).is_err());
+
+    // Now the remote offers both commits without their bindings.
+    let strip = |commit: Commit| {
+        commit
+            .with_leaf_hashes(LeafHashIndex::default())
+            .with_leaf_hashes_required(false)
+    };
+    fixture.replace(&strip(first));
+    fixture.replace(&strip(second));
+    let result = reader.volume_pull(volume.vid);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+        ),
+        "{result:?}"
+    );
+}
+
+/// A volume opened before its remote log had commits has no sync point. If
+/// another volume in the same store fetches that log first, the push is
+/// refused as diverged instead of tripping an assertion.
+#[test]
+fn first_push_after_log_was_fetched_elsewhere_reports_divergence() {
+    let fixture = Fixture::new();
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let runtime = fixture.runtime(storage, false);
+    let late = runtime
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+
+    let (other, volume) = fixture.peer(false);
+    Fixture::push_page(&other, &volume, 0x11);
+    runtime.fetch_log(fixture.log.clone(), None, None).unwrap();
+
+    let mut writer = runtime.volume_writer(late.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x22))
+        .unwrap();
+    writer.commit().unwrap();
+    let result = runtime.volume_push(late.vid);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::VolumeDiverged(_)))
+        ),
+        "{result:?}"
+    );
+}
+
+/// As above, but the fetch fails while reading a later commit, before
+/// anything reaches storage.
+#[test]
+fn fetch_failing_on_a_malformed_commit_keeps_the_verified_boundary() {
+    use graft::core::commit::SegmentIdx;
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    let first = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let second = writer
+        .get_commit(&fixture.log, LSN::FIRST.next())
+        .unwrap()
+        .unwrap();
+
+    // LSN 2 loses its frame index, which makes it structurally invalid.
+    let seg = second.segment_idx().unwrap();
+    fixture.replace(&second.clone().with_segment_idx(Some(SegmentIdx::new(
+        seg.sid().clone(),
+        seg.pageset().clone(),
+    ))));
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let reader = fixture.runtime(storage, false);
+    let volume = reader
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    assert!(reader.volume_pull(volume.vid.clone()).is_err());
+
+    let strip = |commit: Commit| {
+        commit
+            .with_leaf_hashes(LeafHashIndex::default())
+            .with_leaf_hashes_required(false)
+    };
+    fixture.replace(&strip(first));
+    fixture.replace(&strip(second));
+    let result = reader.volume_pull(volume.vid);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+        ),
+        "{result:?}"
+    );
+}
+
+/// Checking out a volume's own unpushed local log works in strict mode:
+/// local writes have no remote binding to require.
+#[test]
+fn strict_checkout_of_unpushed_local_log() {
+    use graft::core::logref::LogRef;
+    let fixture = Fixture::new();
+    let (runtime, volume) = fixture.peer(true);
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x11))
+        .unwrap();
+    writer.commit().unwrap();
+    let fork = runtime
+        .volume_from_logref(LogRef::new(volume.local.clone(), LSN::FIRST))
+        .unwrap()
+        .expect("the local commit exists");
+    let reader = runtime.volume_reader(fork.vid).unwrap();
+    assert_eq!(
+        reader.read_page(PageIdx::FIRST).unwrap(),
+        Page::test_filled(0x11)
+    );
 }

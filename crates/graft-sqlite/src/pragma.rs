@@ -444,7 +444,7 @@ fn format_volume_audit(runtime: &Runtime, file: &VolFile) -> Result<String, ErrC
         ))
     } else {
         let missing = missing_pages.cardinality().to_usize();
-        let have = pages - missing;
+        let have = pages.saturating_sub(missing);
         let pct = (have as f64) / (pages as f64) * 100.0;
         Ok(formatdoc!(
             "

@@ -79,6 +79,10 @@ impl Runtime {
     }
 
     pub(crate) fn read_page(&self, snapshot: &Snapshot, pageidx: PageIdx) -> Result<Page> {
+        // Older commits can hold pages beyond a later, smaller page count.
+        if !snapshot.page_count.contains(pageidx) {
+            return Ok(Page::EMPTY);
+        }
         let reader = self.storage().read();
         let Some((key, leaf)) = reader.search_page_version(snapshot, pageidx)? else {
             return Ok(Page::EMPTY);
@@ -97,7 +101,13 @@ impl Runtime {
             .ok_or(LogicalErr::InvalidMerkleCommit { commit: key })?;
         let hashes = stored.page_hashes();
         if !stored.verified {
-            snapshot.check_required_leaf_hashes(commit, self.inner.require_leaf_hashes)?;
+            // An unverified row was stored without a checked binding. Apply
+            // the log's policy and check any inline index before trusting it.
+            commit.verify_leaf_index(reader.required_from(
+                snapshot,
+                &commit.log,
+                self.inner.require_leaf_hashes,
+            )?)?;
             if let Some(page) = reader.read_page(idx.sid.clone(), pageidx)? {
                 hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
                 return Ok(page);
@@ -183,12 +193,16 @@ impl Runtime {
 
     /// creates a new volume by forking an existing logref
     pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>> {
-        Ok(self.storage().volume_from_logref(logref)?)
+        Ok(self
+            .storage()
+            .volume_from_logref(logref, self.inner.require_leaf_hashes)?)
     }
 
     /// creates a new volume by forking an existing snapshot
     pub fn volume_from_snapshot(&self, snapshot: &Snapshot) -> Result<Volume> {
-        Ok(self.storage().volume_from_snapshot(snapshot)?)
+        Ok(self
+            .storage()
+            .volume_from_snapshot(snapshot, self.inner.require_leaf_hashes)?)
     }
 
     /// retrieves an existing volume. returns `LogicalErr::VolumeNotFound` if missing
@@ -204,6 +218,10 @@ impl Runtime {
 
     /// fetches the latest changes to the remote and then pulls them into the volume
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
+        // One push or pull at a time per volume, so a pull never recovers a
+        // push that is still in flight.
+        let sync_lock = self.storage().volume_sync_lock(&vid);
+        let _sync_guard = self.inner.tokio.block_on(sync_lock.lock());
         let volume = self.inner.storage.read().volume(&vid)?;
         self.fetch_log(volume.remote.clone(), None, None)?;
 
@@ -323,20 +341,16 @@ impl Runtime {
             .unwrap_or_default();
         for commit in reader.commits(snapshot) {
             let commit = commit?;
+            // One policy for every commit: strict mode or the log's boundary
+            // for remote logs, and any claimed binding on the local log.
+            commit.verify_leaf_index(reader.required_from(
+                snapshot,
+                &commit.log,
+                self.inner.require_leaf_hashes,
+            )?)?;
             let Some(idx) = commit.nonempty_segment() else {
-                // Local forks can assign a new log/LSN to a page-count-only commit.
-                if snapshot.is_local_log(&commit.log) && commit.leaf_hashes.is_empty() {
-                    continue;
-                }
-                let min_lsn = if self.inner.require_leaf_hashes {
-                    Some(LSN::FIRST)
-                } else {
-                    reader.log_boundary(&commit.log)?
-                };
-                commit.verify_leaf_index(min_lsn)?;
                 continue;
             };
-            commit.verify_leaf_index(None)?;
             let visible = remaining.cut(&idx.pageset);
             if commit.leaf_hashes.is_empty() {
                 continue;
@@ -490,24 +504,19 @@ mod tests {
         tokio_rt.block_on(task).unwrap();
     }
 
-    /// Regression: a legacy commit (created before the leaf-hash feature) has an
-    /// empty `LeafHashIndex` but carries a `commit_hash` computed by the old
-    /// pre-Merkle scheme. `verify_snapshot_commit_hashes` must skip such commits
-    /// rather than recompute them with the new Merkle builder, which would always
-    /// mismatch and raise a false-positive `CommitHashMismatch` on legitimate
-    /// upstream / pre-Merkle data.
+    /// A stored row that lost its leaf index at or after the log's boundary is
+    /// refused by ordinary reads, hydrate and audit alike, in default mode. A
+    /// row whose inline index does not match its commit hash is not trusted.
     #[test]
-    fn legacy_commit_skipped_in_hydrate_verification() {
-        use crate::core::{CommitHashBuilder, PageCount, commit::LeafHashIndex};
-        use crate::{lsn, pageidx};
+    fn unverified_rows_follow_the_log_policy() {
+        use crate::core::{commit::LeafHashIndex, compute_leaf_hash, lsn::LSN};
+        use crate::{GraftErr, LogicalErr, pageidx};
 
-        // Kept in scope so the tokio Handle handed to Runtime stays valid.
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
             .start_paused(true)
             .enable_all()
             .build()
             .unwrap();
-
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let runtime = Runtime::new(
@@ -517,9 +526,6 @@ mod tests {
             None,
             false,
         );
-
-        // Produce a genuine commit and push it so it gains a segment index,
-        // leaf hashes, and a Merkle-format commit hash.
         let log = LogId::random();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
@@ -529,63 +535,54 @@ mod tests {
         writer
             .write_page(pageidx!(1), Page::test_filled(0xAA))
             .unwrap();
-        writer
-            .write_page(pageidx!(2), Page::test_filled(0xBB))
-            .unwrap();
         writer.commit().unwrap();
         runtime.volume_push(vid.clone()).unwrap();
 
         let reader = runtime.volume_reader(vid.clone()).unwrap();
         let snapshot = reader.snapshot().clone();
-        // Force pages local so the verification scan can read them back.
         reader.read_page(pageidx!(1)).unwrap();
-        reader.read_page(pageidx!(2)).unwrap();
-
-        // Control: the genuine (Merkle-format) commit verifies cleanly.
         runtime.verify_snapshot_commit_hashes(&snapshot).unwrap();
+        let genuine = runtime.get_commit(&log, LSN::FIRST).unwrap().unwrap();
 
-        // Find the genuine commit directly in the snapshot (avoids guessing its
-        // log/LSN) and rewrite it in place as a legacy commit: drop the leaf
-        // hashes and swap in a stale hash the Merkle builder would never produce.
-        let genuine = {
-            let read = storage.read();
-            read.commits(&snapshot)
-                .find_map(|c| {
-                    let c = c.unwrap();
-                    (!c.leaf_hashes.is_empty()
-                        && c.commit_hash.is_some()
-                        && c.segment_idx.is_some())
-                    .then_some(c)
-                })
-                .expect("snapshot should contain a Merkle commit after push")
-        };
-
-        let stale_hash = CommitHashBuilder::new(
-            log.clone(),
-            lsn!(424242),
-            genuine.page_count,
-            PageCount::ZERO,
-        )
-        .build();
-        assert_ne!(
-            genuine.commit_hash.as_ref(),
-            Some(&stale_hash),
-            "stale hash must differ from the genuine commit hash"
-        );
-
-        let legacy = genuine
-            .with_leaf_hashes(LeafHashIndex::default())
-            .with_leaf_hashes_required(false)
-            .with_commit_hash(Some(stale_hash));
-
+        // The push established the boundary at LSN 1. Rewrite the stored row
+        // without its leaf index.
         let mut batch = storage.batch();
-        batch.write_commit(legacy);
+        batch.write_commit(
+            genuine
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::default())
+                .with_leaf_hashes_required(false),
+        );
         batch.commit().unwrap();
+        let missing = |result: Result<(), GraftErr>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+                ),
+                "{result:?}"
+            );
+        };
+        missing(reader.read_page(pageidx!(1)).map(|_| ()));
+        missing(runtime.snapshot_hydrate(snapshot.clone()));
+        missing(runtime.verify_snapshot_commit_hashes(&snapshot));
 
-        // With an empty leaf-hash index the legacy commit must be skipped.
-        // Before the guard, this returned LogicalErr::CommitHashMismatch.
-        runtime
-            .verify_snapshot_commit_hashes(&snapshot)
-            .expect("legacy commit (empty leaf hashes) must be skipped, not recomputed");
+        // Rewrite it with an inline index describing other bytes, and cache
+        // those bytes.
+        let other = Page::test_filled(0x77);
+        let leaf = compute_leaf_hash(pageidx!(1), &other);
+        let sid = genuine.segment_idx().unwrap().sid().clone();
+        let mut batch = storage.batch();
+        batch.write_commit(genuine.with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), leaf)])));
+        batch.write_page(sid, pageidx!(1), other);
+        batch.commit().unwrap();
+        let result = reader.read_page(pageidx!(1));
+        assert!(
+            matches!(
+                result,
+                Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+            ),
+            "{result:?}"
+        );
     }
 }

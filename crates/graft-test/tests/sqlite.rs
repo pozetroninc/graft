@@ -268,14 +268,16 @@ fn test_sqlite_query_only_fetches_needed_pages() {
         .unwrap();
     assert_eq!(value, 4096);
 
-    // only 5 pages retrieved
+    // 7 of the 14 visible pages are now cached. The count covers visible
+    // pages only: a page of an unfetched frame that a newer commit shadows is
+    // not missing.
     assert_eq!(
         reader
             .snapshot_missing_pages(&snapshot)
             .unwrap()
             .cardinality()
             .to_usize(),
-        9
+        7
     );
 
     // perform a query that reads all rows

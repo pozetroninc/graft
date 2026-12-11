@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt::Debug, ops::RangeInclusive, path::Path};
+use std::{collections::BTreeMap, fmt::Debug, ops::RangeInclusive, path::Path, sync::Arc};
 
 use crate::{
     core::{
@@ -105,6 +105,12 @@ pub struct FjallStorage {
     /// To make read-only txns safe, use the same snapshot for all reads
     /// To make write-only txns safe, they must be monotonic
     lock: Mutex<()>,
+
+    /// One lock per volume, held across a whole push or pull. Both span
+    /// network I/O and act on the volume's pending commit, so they must not
+    /// interleave: a pull could otherwise treat a push that is still in
+    /// flight as failed and clear its pending record.
+    sync_locks: Mutex<std::collections::HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Debug for FjallStorage {
@@ -128,7 +134,22 @@ impl FjallStorage {
     ) -> Result<Self, FjallStorageErr> {
         let db = builder.open()?;
         let ks = Keyspaces::open(&db)?;
-        Ok(Self { db, ks, lock: Default::default() })
+        Ok(Self {
+            db,
+            ks,
+            lock: Default::default(),
+            sync_locks: Default::default(),
+        })
+    }
+
+    /// The lock serialising push and pull for one volume.
+    pub(crate) fn volume_sync_lock(&self, vid: &VolumeId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.sync_locks.lock();
+        // Drop locks nobody holds or waits on, so the map does not grow with
+        // every volume ever synced. This runs under the registry lock, so two
+        // operations on one volume still share one mutex.
+        locks.retain(|other, lock| other == vid || Arc::strong_count(lock) > 1);
+        locks.entry(vid.clone()).or_default().clone()
     }
 
     pub(crate) fn read(&self) -> ReadGuard<'_> {
@@ -201,27 +222,65 @@ impl FjallStorage {
     }
 
     pub fn volume_delete(&self, vid: &VolumeId) -> Result<(), FjallStorageErr> {
-        self.ks.volumes.remove(vid.clone())
+        // An older store may hold a log's boundary only on a volume record.
+        // Move it to the per-log record in the same batch as the delete.
+        let writer = self.read_write();
+        let mut batch = self.batch();
+        if let Some(volume) = writer.read.snapshot.get(&self.ks.volumes, vid)? {
+            writer.stage_log_boundary(&mut batch, &volume.remote, None)?;
+        }
+        batch.batch.remove_typed(&self.ks.volumes, vid.clone());
+        batch.commit()
     }
 
-    pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>, FjallStorageErr> {
+    pub fn volume_from_logref(
+        &self,
+        logref: LogRef,
+        require_leaf_hashes: bool,
+    ) -> Result<Option<Volume>, FjallStorageErr> {
         let Some(page_count) = self.read().page_count(&logref.log, logref.lsn)? else {
             return Ok(None);
         };
-        let snapshot = Snapshot::new(logref.log, LSN::FIRST..=logref.lsn, page_count);
-        self.volume_from_snapshot(&snapshot).map(Some)
+        // A volume's own local log holds unpushed writes, which have no
+        // remote binding to require.
+        let reader = self.read();
+        let mut is_local = false;
+        for volume in reader.iter_volumes() {
+            is_local |= volume?.local == logref.log;
+        }
+        drop(reader);
+        let lsns = LSN::FIRST..=logref.lsn;
+        let snapshot = if is_local {
+            Snapshot::new_local(logref.log, lsns, page_count)
+        } else {
+            Snapshot::new(logref.log, lsns, page_count)
+        };
+        self.volume_from_snapshot(&snapshot, require_leaf_hashes)
+            .map(Some)
     }
 
-    pub fn volume_from_snapshot(&self, snapshot: &Snapshot) -> Result<Volume, FjallStorageErr> {
+    /// Forks a snapshot into a new volume.
+    ///
+    /// Each source commit is checked under its own identity and the policy of
+    /// its log before it is copied, so a fork never carries over history the
+    /// source would refuse to serve.
+    pub fn volume_from_snapshot(
+        &self,
+        snapshot: &Snapshot,
+        require_leaf_hashes: bool,
+    ) -> Result<Volume, FjallStorageErr> {
         let volume = Volume::new_random();
-        let commits = self
-            .read()
-            .commits(snapshot)
-            .collect::<Result<Vec<_>, _>>()?;
+        let reader = self.read();
+        let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
         for commit in commits {
             lsn = lsn.checked_prev().unwrap();
+            commit.verify_leaf_index(reader.required_from(
+                snapshot,
+                &commit.log,
+                require_leaf_hashes,
+            )?)?;
             // The commit hash covers the log and LSN, so it is rebuilt for the
             // fork. A rebound Merkle commit is a checked binding and is stored
             // like a fetched one.
@@ -242,7 +301,7 @@ pub(crate) enum PageHashes {
 }
 
 impl StoredCommit {
-    fn has_leaf_hashes(&self) -> bool {
+    pub(crate) fn has_leaf_hashes(&self) -> bool {
         if self.verified {
             self.header.nonempty_segment().is_some()
         } else {
@@ -578,6 +637,24 @@ impl<'a> ReadGuard<'a> {
             .collect()
     }
 
+    /// The LSN from which commits on `log` must carry a Merkle binding, as
+    /// seen through `snapshot`. The snapshot's own local log has no
+    /// requirement; a remote log uses strict mode or its stored boundary.
+    pub(crate) fn required_from(
+        &self,
+        snapshot: &Snapshot,
+        log: &LogId,
+        require_leaf_hashes: bool,
+    ) -> Result<Option<LSN>, FjallStorageErr> {
+        if snapshot.is_local_log(log) {
+            Ok(None)
+        } else if require_leaf_hashes {
+            Ok(Some(LSN::FIRST))
+        } else {
+            self.log_boundary(log)
+        }
+    }
+
     pub(crate) fn log_boundary(&self, log: &LogId) -> Result<Option<LSN>, FjallStorageErr> {
         match self.snapshot.get(&self.ks().log_integrity, log)? {
             Some(record) => Ok(record.leaf_hash_min_lsn),
@@ -710,16 +787,44 @@ impl<'a> ReadGuard<'a> {
             // find candidate frames (intersects with the visible pageset)
             let frames = idx.iter_frames(|pages| pageset.contains_any(pages));
 
-            // find frames for which we are missing the first page.
-            // since we always download entire segment frames, if we are missing
-            // the first page, we are missing all the pages (in the frame)
-            for frame in frames {
-                if let Some(first_page) = frame.pageset.first()
-                    && !self.snapshot.contains_key(
-                        &self.ks().pages,
-                        &PageKey::new(frame.sid.clone(), first_page),
-                    )?
-                {
+            // A local segment has no frames. Its pages cannot be fetched
+            // again, but an absent one is still missing.
+            if idx.frames.is_empty() {
+                let mut absent = Vec::new();
+                for pageidx in pageset.iter() {
+                    if !self
+                        .snapshot
+                        .contains_key(&self.ks().pages, &PageKey::new(idx.sid.clone(), pageidx))?
+                    {
+                        absent.push(pageidx.to_u32());
+                    }
+                }
+                if !absent.is_empty() {
+                    missing_frames.push(SegmentRangeRef {
+                        sid: idx.sid.clone(),
+                        bytes: 0..0,
+                        pageset: PageSet::from(Splinter::from_iter(absent)),
+                    });
+                }
+                continue;
+            }
+
+            // A frame is missing if any of its visible pages is absent. The
+            // returned page set holds exactly the absent visible pages.
+            for mut frame in frames {
+                let mut absent = Vec::new();
+                for pageidx in frame.pageset.iter() {
+                    if pageset.contains(pageidx)
+                        && !self.snapshot.contains_key(
+                            &self.ks().pages,
+                            &PageKey::new(frame.sid.clone(), pageidx),
+                        )?
+                    {
+                        absent.push(pageidx.to_u32());
+                    }
+                }
+                if !absent.is_empty() {
+                    frame.pageset = PageSet::from(Splinter::from_iter(absent));
                     missing_frames.push(frame);
                 }
             }
@@ -868,6 +973,38 @@ impl<'a> ReadWriteGuard<'a> {
         Ok(boundary)
     }
 
+    /// Records the boundary shown by the leading commits of a fetch that
+    /// failed before it could be stored. Stops at the first commit that does
+    /// not check out. Stores no commits.
+    pub(crate) fn record_verified_boundary(
+        &self,
+        log: &LogId,
+        commits: &[Commit],
+        required_from: Option<LSN>,
+    ) -> Result<(), FjallStorageErr> {
+        let mut batch = self.read.storage.batch();
+        let boundary = self.stage_log_boundary(&mut batch, log, None)?;
+        let required_from = boundary.into_iter().chain(required_from).min();
+        let mut verified_from: Option<LSN> = None;
+        for commit in commits {
+            let existing = self.read.get_commit(log, commit.lsn)?;
+            if existing.as_ref().is_some_and(|stored| stored != commit)
+                || commit.verify_leaf_index(required_from).is_err()
+            {
+                break;
+            }
+            if commit.establishes_leaf_hash_boundary() {
+                verified_from = verified_from.into_iter().chain([commit.lsn]).min();
+            }
+        }
+        if verified_from.is_some() {
+            let mut batch = self.read.storage.batch();
+            self.stage_log_boundary(&mut batch, log, verified_from)?;
+            batch.commit()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn store_fetched_commits(
         &self,
         log: &LogId,
@@ -882,21 +1019,42 @@ impl<'a> ReadWriteGuard<'a> {
             .min();
         let boundary = self.stage_log_boundary(&mut batch, log, observed)?;
         let required_from = boundary.into_iter().chain(required_from).min();
-        for commit in commits {
-            let existing = self.read.get_commit(log, commit.lsn)?;
-            // Checkpoints are marked at creation. There is no production
-            // operation that rewrites an existing commit, even its segment ID.
-            if existing.as_ref().is_some_and(|stored| stored != &commit) {
-                return Err(LogicalErr::StoredCommitMismatch { commit: commit.logref() }.into());
+        // The earliest commit in this fetch whose Merkle binding verified.
+        let mut verified_from: Option<LSN> = None;
+        let store = |batch: &mut WriteBatch<'_>| -> Result<(), FjallStorageErr> {
+            for commit in commits {
+                let existing = self.read.get_commit(log, commit.lsn)?;
+                // Checkpoints are marked at creation. There is no production
+                // operation that rewrites an existing commit, even its segment ID.
+                if existing.as_ref().is_some_and(|stored| stored != &commit) {
+                    return Err(LogicalErr::StoredCommitMismatch { commit: commit.logref() }.into());
+                }
+                commit.verify_leaf_index(required_from)?;
+                if commit.establishes_leaf_hash_boundary() {
+                    verified_from = verified_from.into_iter().chain([commit.lsn]).min();
+                }
+                if existing.is_none() {
+                    let verified = commit.establishes_leaf_hash_boundary()
+                        || required_from.is_some_and(|min| commit.lsn >= min);
+                    batch.store_commit(commit, verified);
+                }
             }
-            commit.verify_leaf_index(required_from)?;
-            if existing.is_none() {
-                let verified = commit.establishes_leaf_hash_boundary()
-                    || required_from.is_some_and(|min| commit.lsn >= min);
-                batch.store_commit(commit, verified);
+            Ok(())
+        };
+        match store(&mut batch) {
+            Ok(()) => batch.commit(),
+            Err(err) => {
+                // The fetch is rejected as a whole, but a binding that
+                // verified has been observed. Keep that boundary so a later
+                // fetch cannot accept a commit without one at that LSN.
+                if verified_from.is_some() {
+                    let mut batch = self.read.storage.batch();
+                    self.stage_log_boundary(&mut batch, log, verified_from)?;
+                    batch.commit()?;
+                }
+                Err(err)
             }
         }
-        batch.commit()
     }
 
     /// opens a volume. if any id is missing, it will be randomly
@@ -1016,9 +1174,17 @@ impl<'a> ReadWriteGuard<'a> {
     pub fn remote_commit_prepare(
         self,
         vid: &VolumeId,
+        local: &LogId,
+        remote: &LogId,
         pending_commit: PendingCommit,
     ) -> Result<(), FjallStorageErr> {
         let volume = self.read.volume(vid)?;
+
+        // The volume may have been deleted and reopened with other logs
+        // while this push was planning.
+        if &volume.local != local || &volume.remote != remote {
+            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
+        }
 
         assert!(
             volume.pending_commit().is_none(),
@@ -1032,12 +1198,13 @@ impl<'a> ReadWriteGuard<'a> {
                 "BUG: local_watermark monotonicity violation"
             );
         }
+        // Another volume on the same remote log may have fetched a newer
+        // commit while this push was planning. The plan is stale; the next
+        // attempt will see the new state.
         let latest_remote = self.read.latest_lsn(&volume.remote)?;
-        assert_eq!(
-            latest_remote,
-            pending_commit.commit.checked_prev(),
-            "BUG: remote lsn monotonicity violation"
-        );
+        if latest_remote != pending_commit.commit.checked_prev() {
+            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
+        }
 
         // remember to set the commit hash
         assert!(pending_commit.commit_hash != CommitHash::ZERO);
@@ -1059,12 +1226,18 @@ impl<'a> ReadWriteGuard<'a> {
         let volume = self.read.volume(vid)?;
 
         // verify the pending commit matches the remote commit
-        let pending_commit = volume.pending_commit.unwrap();
-        assert_eq!(remote_commit.lsn(), pending_commit.commit);
-        assert_eq!(
-            remote_commit.commit_hash(),
-            Some(&pending_commit.commit_hash)
-        );
+        if volume.remote != remote_commit.log {
+            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
+        }
+        // Completion applies only to the exact operation that was prepared.
+        let pending_commit = volume
+            .pending_commit
+            .clone()
+            .filter(|pending| {
+                pending.commit == remote_commit.lsn()
+                    && Some(&pending.commit_hash) == remote_commit.commit_hash()
+            })
+            .ok_or_else(|| LogicalErr::VolumeConcurrentWrite(volume.vid.clone()))?;
 
         // if we already know about this remote commit (which can happen during
         // recovery), verify that the commit we have is the same as the remote
@@ -1086,10 +1259,9 @@ impl<'a> ReadWriteGuard<'a> {
         };
 
         let mut batch = self.read.storage.batch();
-        let observed = remote_commit
-            .establishes_leaf_hash_boundary()
-            .then_some(remote_commit.lsn);
-        self.stage_log_boundary(&mut batch, &remote_commit.log, observed)?;
+        // This writer only pushes commits with a Merkle binding, so its own
+        // push establishes the boundary whatever the fetched copy claims.
+        self.stage_log_boundary(&mut batch, &remote_commit.log, Some(remote_commit.lsn))?;
         if existing.is_none() {
             // The push path built the index and commitment together.
             batch.store_commit(remote_commit, true);
@@ -1122,7 +1294,13 @@ impl<'a> ReadWriteGuard<'a> {
             tracing::debug!(?pending, "attempting to recover pending commit");
 
             match self.read.get_commit(&volume.remote, pending.commit)? {
-                Some(commit) if commit.commit_hash() == Some(&pending.commit_hash) => {
+                // This writer only pushes commits with a Merkle binding, so
+                // the hash alone is not enough: a commit carrying our hash
+                // without a valid binding is not the commit we prepared.
+                Some(commit)
+                    if commit.commit_hash() == Some(&pending.commit_hash)
+                        && commit.verify_leaf_index(Some(commit.lsn)).is_ok() =>
+                {
                     // case 1: remote contains the commit
                     #[cfg(feature = "precept")]
                     precept::expect_reachable!("recover pending commit: success", { "vid": vid });

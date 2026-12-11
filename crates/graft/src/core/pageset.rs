@@ -157,10 +157,14 @@ derive_newtype_proxy!(
         self.splinter.encode_to_bytes()
     }
     from_proxy(&mut self, proxy) {
-        *self = PageSet::new(
-            CowSplinter::from_bytes(proxy)
-                .map_err(|_| bilrost::DecodeErrorKind::InvalidValue)?
-        );
+        let splinter = CowSplinter::from_bytes(proxy)
+            .map_err(|_| bilrost::DecodeErrorKind::InvalidValue)?;
+        // Decoded bytes can come from a remote. Reject index zero here
+        // instead of asserting.
+        if splinter.contains(0) {
+            return Err(bilrost::DecodeErrorKind::InvalidValue);
+        }
+        *self = PageSet { splinter };
         Ok(())
     }
 );

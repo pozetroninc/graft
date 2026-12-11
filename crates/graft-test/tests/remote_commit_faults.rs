@@ -245,7 +245,19 @@ fn recovery_rejects_relabelled_commit_with_pending_hash() {
                 seg.sid().clone(),
                 PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST),
             )
-            .with_frames(seg.frames.clone()),
+            // Keep the frame index consistent with the moved page, so the
+            // commit is structurally valid and only its binding is wrong.
+            .with_frames(
+                seg.frames
+                    .iter()
+                    .map(|frame| {
+                        graft::core::commit::SegmentFrameIdx::new(
+                            frame.frame_size(),
+                            PageIdx::FIRST,
+                        )
+                    })
+                    .collect(),
+            ),
         ))
         .with_leaf_hashes(LeafHashIndex::new(&[(PageIdx::FIRST, leaf)]));
     tokio
@@ -262,4 +274,58 @@ fn recovery_rejects_relabelled_commit_with_pending_hash() {
         runtime.volume_get(&volume.vid).unwrap().pending_commit,
         Some(pending)
     );
+}
+
+/// On a first push there is no boundary yet, so a leafless replacement at
+/// LSN 1 passes fetch as legacy. Recovery must not accept it on the strength
+/// of the pending hash alone.
+#[test]
+fn first_push_recovery_rejects_stripped_commit() {
+    let _fault_lock = graft_test::fault_lock();
+    use graft::{GraftErr, LogicalErr, core::lsn::LSN};
+    graft_test::ensure_test_env();
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x11))
+        .unwrap();
+    writer.commit().unwrap();
+
+    precept::fault::get_fault_by_name("RemoteCommit: after commit")
+        .unwrap()
+        .set_pending(1);
+    assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
+    let pending = runtime
+        .volume_get(&volume.vid)
+        .unwrap()
+        .pending_commit
+        .expect("the push should be pending");
+
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let genuine = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, LSN::FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(genuine.commit_hash.as_ref(), Some(&pending.commit_hash));
+    let stripped = genuine
+        .with_leaf_hashes(Default::default())
+        .with_leaf_hashes_required(false);
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&stripped))
+        .unwrap();
+
+    let result = runtime.volume_push(volume.vid.clone());
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::VolumeDiverged(_)))
+        ),
+        "{result:?}"
+    );
+    // The stripped commit was not acknowledged as our push.
+    assert_eq!(runtime.volume_get(&volume.vid).unwrap().sync(), None);
 }

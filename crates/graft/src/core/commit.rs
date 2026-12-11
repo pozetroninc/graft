@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut, Range, RangeInclusive};
 use bilrost::Message;
 use bytes::Bytes;
 use itertools::Itertools;
-use splinter_rs::Splinter;
+use splinter_rs::{Optimizable, PartitionRead, PartitionWrite, Splinter};
 use thin_vec::ThinVec;
 
 use crate::LogicalErr;
@@ -274,6 +274,63 @@ impl Commit {
         self.check_hash(self.empty_merkle_hash())
     }
 
+    /// Checks the structure of a commit decoded from remote bytes and
+    /// rebuilds its page set from the entries actually read.
+    ///
+    /// The page set decoder validates only its outer structure, so every
+    /// entry is read once here and the set is replaced with an owned copy.
+    /// Later code can then rely on its cardinality, ordering and iteration
+    /// agreeing with each other. The frame index must partition the page set
+    /// with non-empty frames whose sizes sum without overflow.
+    ///
+    /// Callers at the remote boundary run this under `catch_unwind`, because
+    /// the page set library can panic on a malformed encoding.
+    pub(crate) fn validate_untrusted(&mut self) -> Result<(), &'static str> {
+        let Some(idx) = self.segment_idx.as_mut() else {
+            return Ok(());
+        };
+        let mut owned = Splinter::default();
+        let mut previous = 0u32;
+        for value in idx.pageset.splinter().iter() {
+            if value <= previous {
+                return Err("page set is not strictly increasing from 1");
+            }
+            previous = value;
+            owned.insert(value);
+        }
+        owned.optimize();
+        idx.pageset = PageSet::from(owned);
+
+        if idx.pageset.is_empty() {
+            return if idx.frames.is_empty() {
+                Ok(())
+            } else {
+                Err("frames without pages")
+            };
+        }
+        let mut total = 0u64;
+        let mut last = None;
+        for frame in &idx.frames {
+            if frame.frame_size == 0 {
+                return Err("empty frame");
+            }
+            total = total
+                .checked_add(frame.frame_size)
+                .ok_or("frame sizes overflow")?;
+            if last.is_some_and(|last| frame.last_pageidx <= last) {
+                return Err("frames are not strictly increasing");
+            }
+            if !idx.pageset.contains(frame.last_pageidx) {
+                return Err("frame ends on a page outside the page set");
+            }
+            last = Some(frame.last_pageidx);
+        }
+        if last != idx.pageset.last() {
+            return Err("frames do not cover the page set");
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_leaf_index(&self, min_lsn: Option<LSN>) -> Result<(), LogicalErr> {
         if self.leaf_hashes.is_empty() {
             return self.check_required_leaf_hashes(min_lsn);
@@ -321,23 +378,39 @@ impl Commit {
     /// The commit hash covers the log and LSN, so a Merkle commit gets a new
     /// hash for its new identity. The leaf hashes do not depend on the
     /// identity and are kept. The commit is checked under its current identity
-    /// first, so an invalid binding is never carried over. A commit without a
-    /// Merkle binding (local or legacy) only changes its log and LSN.
+    /// first, so an invalid binding is never carried over. A commit that
+    /// claims a Merkle binding (it has leaf hashes or is flagged as requiring
+    /// them) must have a valid one. A commit without a Merkle binding (local
+    /// or legacy) only changes its log and LSN.
+    ///
+    /// Checkpoint references use the source log's LSNs. Only the commit's own
+    /// checkpoint status carries over.
     pub(crate) fn rebind(mut self, log: LogId, lsn: LSN) -> Result<Self, LogicalErr> {
-        if !self.leaf_hashes.is_empty() {
+        let bound = if !self.leaf_hashes.is_empty() {
             self.check_hash(self.merkle_hash()?)?;
-            self.log = log;
-            self.lsn = lsn;
-            self.commit_hash = Some(self.merkle_hash()?);
-        } else if self.nonempty_segment().is_none()
-            && self.commit_hash == Some(self.empty_merkle_hash())
-        {
-            self.log = log;
-            self.lsn = lsn;
-            self.commit_hash = Some(self.empty_merkle_hash());
+            true
+        } else if self.leaf_hashes_required {
+            self.check_required_leaf_hashes(None)?;
+            true
         } else {
-            self.log = log;
-            self.lsn = lsn;
+            self.nonempty_segment().is_none() && self.commit_hash == Some(self.empty_merkle_hash())
+        };
+        let checkpoint = self.is_checkpoint();
+        self.log = log;
+        self.lsn = lsn;
+        self.checkpoints = if checkpoint {
+            ThinVec::from_iter([lsn])
+        } else {
+            ThinVec::new()
+        };
+        if bound {
+            self.commit_hash = Some(if self.leaf_hashes.is_empty() {
+                self.empty_merkle_hash()
+            } else {
+                self.merkle_hash()?
+            });
+            // Lets audit recheck a rebound page-count-only commit.
+            self.leaf_hashes_required = true;
         }
         Ok(self)
     }
@@ -492,11 +565,12 @@ impl SegmentIdx {
         let first_page = self.pageset.iter().next().unwrap_or(PageIdx::FIRST);
         self.frames
             .iter()
-            .scan((0, first_page), |(bytes_acc, pages_acc), frame| {
-                let bytes = *bytes_acc..(*bytes_acc + frame.frame_size);
+            .scan((0u64, first_page), |(bytes_acc, pages_acc), frame| {
+                let end = bytes_acc.saturating_add(frame.frame_size);
+                let bytes = *bytes_acc..end;
                 let pages = *pages_acc..=frame.last_pageidx;
 
-                *bytes_acc += frame.frame_size;
+                *bytes_acc = end;
                 *pages_acc = frame.last_pageidx.saturating_next();
 
                 Some((bytes, pages))

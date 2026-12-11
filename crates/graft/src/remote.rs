@@ -21,6 +21,10 @@ pub mod segment;
 
 const REMOTE_CONCURRENCY: usize = 5;
 const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+/// Largest commit object this client reads or writes. A commit holds 36
+/// bytes of leaf index per changed page, so this allows about 7 million
+/// changed pages in one commit.
+pub(crate) const MAX_COMMIT_BYTES: u64 = 256 * 1024 * 1024;
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -67,8 +71,36 @@ pub enum RemoteErr {
         limit: u64,
     },
 
+    #[error("Commit {commit} is larger than the {limit} byte limit")]
+    CommitTooLarge { commit: LogRef, limit: u64 },
+
+    #[error("Invalid commit {commit}: {reason}")]
+    InvalidCommit {
+        commit: LogRef,
+        reason: &'static str,
+    },
+
     #[error("Failed to decode file: {0}")]
     Decode(#[from] bilrost::DecodeError),
+}
+
+/// Decodes and structurally validates a commit read from the remote.
+///
+/// The page set library documents that a malformed encoding can panic, so
+/// decoding and validation run under `catch_unwind` and a panic is reported as
+/// an invalid commit. This containment relies on unwinding panics.
+fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<Commit> {
+    let invalid = |reason| RemoteErr::InvalidCommit { commit: logref(), reason };
+    match std::panic::catch_unwind(move || -> Result<Commit> {
+        let mut commit = Commit::decode(bytes)?;
+        commit
+            .validate_untrusted()
+            .map_err(|reason| RemoteErr::InvalidCommit { commit: commit.logref(), reason })?;
+        Ok(commit)
+    }) {
+        Ok(result) => result,
+        Err(_) => Err(invalid("decoding panicked")),
+    }
 }
 
 impl RemoteErr {
@@ -78,6 +110,19 @@ impl RemoteErr {
         } else {
             None
         }
+    }
+
+    /// True when the remote returned data that is malformed or is not what
+    /// was asked for, as opposed to a transport or availability failure.
+    pub fn is_invalid_data(&self) -> bool {
+        matches!(
+            self,
+            RemoteErr::InvalidCommit { .. }
+                | RemoteErr::InvalidSegment { .. }
+                | RemoteErr::CommitIdentityMismatch { .. }
+                | RemoteErr::CommitTooLarge { .. }
+                | RemoteErr::Decode(_)
+        )
     }
 
     pub fn precondition_failed(&self) -> bool {
@@ -196,12 +241,34 @@ impl Remote {
     #[tracing::instrument(level = "trace", err(level = "debug"), skip(self))]
     pub async fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>> {
         let path = RemotePath::Commit(log, lsn).build();
-        match self.store.read(&path).await {
-            Ok(res) => {
-                let commit = Commit::decode(res)?;
+        let logref = || LogRef::new(log.clone(), lsn);
+        // Read the object as a stream and stop as soon as it exceeds the
+        // limit, so an oversized object is never buffered whole.
+        let read = async {
+            let mut stream = self.store.reader(&path).await?.into_stream(..).await?;
+            let mut parts = Vec::new();
+            let mut size = 0u64;
+            while let Some(part) = stream.try_next().await? {
+                size = size.saturating_add(part.len() as u64);
+                if size > MAX_COMMIT_BYTES {
+                    return Ok(None);
+                }
+                parts.push(part);
+            }
+            Ok::<_, opendal::Error>(Some(
+                parts.into_iter().flatten().collect::<opendal::Buffer>(),
+            ))
+        };
+        match read.await {
+            Ok(None) => Err(RemoteErr::CommitTooLarge {
+                commit: logref(),
+                limit: MAX_COMMIT_BYTES,
+            }),
+            Ok(Some(res)) => {
+                let commit = decode_untrusted_commit(res.to_bytes(), logref)?;
                 if commit.log != *log || commit.lsn != lsn {
                     return Err(RemoteErr::CommitIdentityMismatch {
-                        expected: LogRef::new(log.clone(), lsn),
+                        expected: logref(),
                         actual: commit.logref(),
                     });
                 }
@@ -219,10 +286,18 @@ impl Remote {
     )]
     pub async fn put_commit(&self, commit: &Commit) -> Result<()> {
         let path = RemotePath::Commit(commit.log(), commit.lsn()).build();
+        let bytes = commit.encode_to_bytes();
+        // Never publish a commit that readers would refuse.
+        if bytes.len() as u64 > MAX_COMMIT_BYTES {
+            return Err(RemoteErr::CommitTooLarge {
+                commit: commit.logref(),
+                limit: MAX_COMMIT_BYTES,
+            });
+        }
         self.store
             .write_options(
                 &path,
-                commit.encode_to_bytes(),
+                bytes,
                 WriteOptions {
                     // Perform an atomic write operation, returning
                     // a precondition error if the commit already exists
@@ -233,6 +308,12 @@ impl Remote {
             )
             .await?;
         Ok(())
+    }
+
+    /// The largest segment this remote accepts, if it has a limit.
+    pub fn segment_size_limit(&self) -> Option<u64> {
+        (self.store.info().scheme() == S3_SCHEME)
+            .then(|| S3_SINGLE_PUT_LIMIT.min(usize::MAX as u64))
     }
 
     /// Creates a segment. An existing ID causes a precondition failure.

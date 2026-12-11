@@ -58,6 +58,14 @@ fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
     builder.write_page(pageidx!(9), &page3);
 
     let (commit_hash, tree) = builder.build_with_tree();
+
+    // The proof must hold against the hash that was actually published, not
+    // only against the one rebuilt here.
+    let published = runtime
+        .get_commit(&vol_info.remote, lsn)?
+        .expect("the pushed commit is stored locally");
+    assert_eq!(published.commit_hash.as_ref(), Some(&commit_hash));
+
     let metadata = CommitMetadata::new(vol_info.remote, lsn, vol_pages, commit_pages);
 
     // Verify the tree has the expected structure.
@@ -366,10 +374,14 @@ fn test_vfs_read_detects_corrupted_cached_page() {
     // corruption via leaf hash verification and return an error.
     let result = sqlite2.query_row("SELECT COUNT(*) FROM items", [], |row| row.get::<_, i64>(0));
 
-    assert!(
-        result.is_err(),
-        "SQLite read should fail due to corrupted page detected by Merkle verification"
-    );
+    // The VFS must report the failed verification itself. SQLITE_IOERR_DATA
+    // (10 | 32 << 8) distinguishes it from SQLite noticing a damaged b-tree.
+    match &result {
+        Err(rusqlite::Error::SqliteFailure(err, _)) => {
+            assert_eq!(err.extended_code, 10 | (32 << 8), "{result:?}")
+        }
+        other => panic!("expected an I/O data error from the VFS, got {other:?}"),
+    }
     eprintln!(
         "  VFS read correctly detected corruption: {}",
         result.unwrap_err()

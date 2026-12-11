@@ -62,7 +62,12 @@ impl Task for AutosyncTask {
                     let local_changes = volume.local_changes(latest_local).is_some();
                     let remote_changes = volume.remote_changes(latest_remote).is_some();
 
-                    if remote_changes && local_changes {
+                    if volume.pending_commit().is_some() {
+                        // An interrupted push looks like divergence once its
+                        // commit has been fetched. Recovery runs first.
+                        fetches.insert(volume.remote);
+                        actions.push(Subtask::Push { vid: volume.vid })
+                    } else if remote_changes && local_changes {
                         // volume has diverged and requires user/app intervention
                     } else if remote_changes {
                         actions.push(Subtask::Pull { vid: volume.vid })
