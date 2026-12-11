@@ -41,7 +41,7 @@ SDK_PATH=$(xcrun --sdk iphonesimulator --show-sdk-path)
 
 xcrun --sdk iphonesimulator swiftc \
     -parse-as-library \
-    -target arm64-apple-ios16.0-simulator \
+    -target arm64-apple-ios17.0-simulator \
     -sdk "$SDK_PATH" \
     -import-objc-header "$SCRIPT_DIR/GraftTest/BridgingHeader.h" \
     -L "$(dirname "$RUST_LIB")" \
@@ -93,7 +93,7 @@ cat > "$BUILD_DIR/GraftTest.app/Info.plist" <<'PLIST'
         <string>UIInterfaceOrientationPortrait</string>
     </array>
     <key>MinimumOSVersion</key>
-    <string>16.0</string>
+    <string>17.0</string>
     <key>DTPlatformName</key>
     <string>iphonesimulator</string>
     <key>CFBundleSupportedPlatforms</key>

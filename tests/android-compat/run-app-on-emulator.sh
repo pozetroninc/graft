@@ -12,7 +12,7 @@ set -euo pipefail
 #   - An emulator or device connected whose ABI is packaged in the APK
 #   - The APK, built with e.g.
 #       TARGET=x86_64-linux-android ./build.sh --jni
-#       ./gradlew :app:assembleDebug -Pgraft.abis=x86_64
+#       gradle :app:assembleDebug -Pgraft.abis=x86_64
 #
 # With more than one device attached, select one with ANDROID_SERIAL.
 #
@@ -28,7 +28,7 @@ RESULT_TIMEOUT_SECONDS=120
 
 if [ ! -f "$APK" ]; then
     echo "ERROR: APK not found at $APK" >&2
-    echo "Build it with ./gradlew :app:assembleDebug (see the comment at the top of this script)." >&2
+    echo "Build it with gradle :app:assembleDebug (see the comment at the top of this script)." >&2
     exit 1
 fi
 

@@ -289,8 +289,8 @@ echo ""
 echo "Build complete."
 if [ "$BUILD_TEST" = true ]; then echo "  Run ./run-on-emulator.sh to test via adb push."; fi
 if [ "$BUILD_JNI" = true ]; then
-    echo "  Build the Android app from $SCRIPT_DIR with (JDK 17 or 21):"
-    echo "    ./gradlew :app:assembleDebug -Pgraft.abis=$ABI"
+    echo "  Build the Android app from $SCRIPT_DIR with Gradle 8.9 (JDK 17 or 21):"
+    echo "    gradle :app:assembleDebug -Pgraft.abis=$ABI"
     echo "  Omit -Pgraft.abis once the JNI library has been built for every ABI the app"
     echo "  packages, then run ./run-app-on-emulator.sh to test it."
 fi

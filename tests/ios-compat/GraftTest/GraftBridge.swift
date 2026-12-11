@@ -32,8 +32,9 @@ enum GraftBridge {
     static func registerVFS() -> String? {
         // graft_static_init() panics, and so aborts the app, when the linked
         // SQLite is older than it supports. The app links the system SQLite,
-        // which is older than that on some iOS releases (e.g. 3.39 on iOS
-        // 16.0), so check first and report a readable failure instead.
+        // which is older than that on some iOS releases (3.39 on iOS 16; the
+        // deployment target is 17.0 for that reason), so check first and
+        // report a readable failure instead.
         let sqliteVersionNumber = sqlite3_libversion_number()
         if sqliteVersionNumber < minSQLiteVersionNumber {
             let sqliteVersion = String(cString: sqlite3_libversion())

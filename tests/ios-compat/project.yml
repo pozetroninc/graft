@@ -1,8 +1,11 @@
 name: GraftTest
 options:
   bundleIdPrefix: dev.orbitinghail.graft
+  # iOS 16 ships SQLite 3.39, older than the 3.43.0 the Graft VFS needs.
+  # iOS 17 is reported to ship 3.43 (not yet confirmed against the SDK's
+  # sqlite3.h); GraftBridge.registerVFS() checks the version at runtime.
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
 
 settings:
   base:
