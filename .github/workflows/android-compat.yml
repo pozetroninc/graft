@@ -59,7 +59,9 @@ jobs:
         id: setup-ndk
         with:
           ndk-version: r27d
-          local-cache: true
+          # No cache: a restored NDK was missing its toolchain and failed
+          # build.sh's check; a fresh download is complete.
+          local-cache: false
 
       - name: Build test binaries, JNI bridge and extension
         env:
