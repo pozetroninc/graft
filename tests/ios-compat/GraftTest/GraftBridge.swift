@@ -5,9 +5,42 @@ import SQLite3
 /// Calls graft_static_init() which registers the "graft" VFS with SQLite.
 enum GraftBridge {
 
+    /// The oldest SQLite the Graft VFS supports (3.43.0), as reported by
+    /// `sqlite3_libversion_number()`. Must match sqlite-plugin's
+    /// `MIN_SQLITE_VERSION_NUMBER`.
+    static let minSQLiteVersionNumber: Int32 = 3_043_000
+
+    /// The name of every result `runSQLiteTest()` reports when all steps run,
+    /// in order. The suite only passes if exactly these results are present
+    /// and all of them passed.
+    static let expectedTestNames = [
+        "Register VFS",
+        "Open DB",
+        "CREATE TABLE",
+        "INSERT 3 rows",
+        "SELECT verify",
+        "COUNT(*) verify",
+    ]
+
+    /// Whether `results` is the complete expected set of results, all passed.
+    static func allPassed(_ results: [TestResult]) -> Bool {
+        results.map { $0.name } == expectedTestNames && results.allSatisfy { $0.passed }
+    }
+
     /// Register the Graft VFS with SQLite.
     /// Returns nil on success, or an error description on failure.
     static func registerVFS() -> String? {
+        // graft_static_init() panics, and so aborts the app, when the linked
+        // SQLite is older than it supports. The app links the system SQLite,
+        // which is older than that on some iOS releases (e.g. 3.39 on iOS
+        // 16.0), so check first and report a readable failure instead.
+        let sqliteVersionNumber = sqlite3_libversion_number()
+        if sqliteVersionNumber < minSQLiteVersionNumber {
+            let sqliteVersion = String(cString: sqlite3_libversion())
+            return "system SQLite \(sqliteVersion) is older than 3.43.0, the minimum Graft supports; "
+                + "the VFS was not registered"
+        }
+
         // Set environment variables for graft config before init.
         // RemoteConfig defaults to "memory" via GRAFT_REMOTE__TYPE=memory
         // data_dir needs to be a writable path on iOS
@@ -63,7 +96,10 @@ enum GraftBridge {
         results.append(TestResult(name: "CREATE TABLE", passed: true, detail: "Table created"))
 
         // Step 4: Clear any existing data (idempotent re-runs) and insert rows
-        _ = execSQL(db: db!, sql: "DELETE FROM test_data")
+        if let err = execSQL(db: db!, sql: "DELETE FROM test_data") {
+            results.append(TestResult(name: "DELETE existing rows", passed: false, detail: err))
+            return results
+        }
         let insertStatements = [
             "INSERT INTO test_data (id, name, value) VALUES (1, 'alpha', 1.1)",
             "INSERT INTO test_data (id, name, value) VALUES (2, 'beta', 2.2)",
@@ -97,7 +133,8 @@ enum GraftBridge {
         var rowIndex = 0
         var selectPassed = true
         var selectDetail = ""
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             let id = sqlite3_column_int(stmt, 0)
             let namePtr = sqlite3_column_text(stmt, 1)
             let name = namePtr.map { String(cString: $0) } ?? ""
@@ -111,11 +148,20 @@ enum GraftBridge {
                 }
             }
             rowIndex += 1
+            stepRC = sqlite3_step(stmt)
         }
 
         if rowIndex != expected.count {
             selectPassed = false
             selectDetail = "Expected \(expected.count) rows, got \(rowIndex)"
+        }
+
+        // The loop ends on anything other than a row; only SQLITE_DONE means
+        // the statement ran to completion.
+        if stepRC != SQLITE_DONE {
+            let errMsg = String(cString: sqlite3_errmsg(db))
+            selectPassed = false
+            selectDetail = "sqlite3_step failed after \(rowIndex) rows, rc=\(stepRC): \(errMsg)"
         }
 
         if selectPassed {
@@ -124,22 +170,41 @@ enum GraftBridge {
         results.append(TestResult(name: "SELECT verify", passed: selectPassed, detail: selectDetail))
 
         // Step 6: Verify row count via COUNT(*)
-        var countStmt: OpaquePointer?
-        let countSQL = "SELECT COUNT(*) FROM test_data"
-        if sqlite3_prepare_v2(db, countSQL, -1, &countStmt, nil) == SQLITE_OK {
-            if sqlite3_step(countStmt) == SQLITE_ROW {
-                let count = sqlite3_column_int(countStmt, 0)
-                let countPassed = count == 3
-                results.append(TestResult(
-                    name: "COUNT(*) verify",
-                    passed: countPassed,
-                    detail: countPassed ? "COUNT(*) = 3" : "COUNT(*) = \(count), expected 3"
-                ))
-            }
-            sqlite3_finalize(countStmt)
-        }
+        results.append(verifyRowCount(db: db!, expected: 3))
 
         return results
+    }
+
+    /// Runs `SELECT COUNT(*)` and checks that it yields exactly one row holding
+    /// `expected`. Every failure, including a failed prepare or step, is
+    /// reported as a failed result.
+    private static func verifyRowCount(db: OpaquePointer, expected: Int32) -> TestResult {
+        let name = "COUNT(*) verify"
+        var countStmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM test_data", -1, &countStmt, nil)
+        if prepRC != SQLITE_OK {
+            let errMsg = String(cString: sqlite3_errmsg(db))
+            return TestResult(name: name, passed: false, detail: "prepare failed, rc=\(prepRC): \(errMsg)")
+        }
+        defer { sqlite3_finalize(countStmt) }
+
+        let rowRC = sqlite3_step(countStmt)
+        if rowRC != SQLITE_ROW {
+            let errMsg = String(cString: sqlite3_errmsg(db))
+            return TestResult(name: name, passed: false, detail: "step returned no row, rc=\(rowRC): \(errMsg)")
+        }
+        let count = sqlite3_column_int(countStmt, 0)
+
+        let doneRC = sqlite3_step(countStmt)
+        if doneRC != SQLITE_DONE {
+            let errMsg = String(cString: sqlite3_errmsg(db))
+            return TestResult(name: name, passed: false, detail: "statement did not finish, rc=\(doneRC): \(errMsg)")
+        }
+
+        if count != expected {
+            return TestResult(name: name, passed: false, detail: "COUNT(*) = \(count), expected \(expected)")
+        }
+        return TestResult(name: name, passed: true, detail: "COUNT(*) = \(count)")
     }
 
     private static func execSQL(db: OpaquePointer, sql: String) -> String? {

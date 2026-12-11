@@ -4,13 +4,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="$SCRIPT_DIR/build"
-RUST_LIB="$REPO_ROOT/target/aarch64-apple-ios-sim/release/libgraft_ext.a"
+# Pass the target directory to cargo explicitly and read the library back from
+# the same place, so CARGO_TARGET_DIR cannot make this script link a stale
+# library from a different directory.
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    case "$CARGO_TARGET_DIR" in
+        /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+        *)  TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;;
+    esac
+else
+    TARGET_DIR="$REPO_ROOT/target"
+fi
+RUST_LIB="$TARGET_DIR/aarch64-apple-ios-sim/release/libgraft_ext.a"
 
 echo "=== Step 1: Cross-compile graft-ext for iOS Simulator ==="
 
 DYLD_FALLBACK_LIBRARY_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
 LIBCLANG_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
 cargo rustc -p graft-ext \
+    --manifest-path "$REPO_ROOT/Cargo.toml" \
+    --target-dir "$TARGET_DIR" \
     --features static \
     --no-default-features \
     --target aarch64-apple-ios-sim \
@@ -96,11 +109,14 @@ echo "App bundle: $BUILD_DIR/GraftTest.app"
 echo ""
 echo "=== Step 3: Install and launch on simulator ==="
 
-# Find a booted simulator or boot one
+# Find a booted iOS simulator, or pick an available iPhone to boot. Other
+# simulator platforms (watchOS, tvOS, ...) cannot run this app.
 DEVICE_ID=$(xcrun simctl list devices booted -j | python3 -c "
 import json, sys
 data = json.load(sys.stdin)
 for runtime, devices in data.get('devices', {}).items():
+    if 'SimRuntime.iOS' not in runtime:
+        continue
     for d in devices:
         if d.get('state') == 'Booted':
             print(d['udid'])
@@ -108,23 +124,27 @@ for runtime, devices in data.get('devices', {}).items():
 " 2>/dev/null || true)
 
 if [ -z "$DEVICE_ID" ]; then
-    echo "No booted simulator found. Booting one..."
+    echo "No booted iOS simulator found. Choosing one to boot..."
     DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c "
 import json, sys
 data = json.load(sys.stdin)
 for runtime, devices in data.get('devices', {}).items():
-    if 'iOS' not in runtime:
+    if 'SimRuntime.iOS' not in runtime:
         continue
     for d in devices:
         if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
             print(d['udid'])
             sys.exit(0)
-sys.exit(1)
-")
-    xcrun simctl boot "$DEVICE_ID"
-    echo "Booted simulator: $DEVICE_ID"
-    sleep 5
+" 2>/dev/null || true)
+    if [ -z "$DEVICE_ID" ]; then
+        echo "ERROR: no available iPhone simulator found. Install an iOS simulator runtime in Xcode." >&2
+        exit 1
+    fi
 fi
+
+# Boots the simulator if it is not already booted, and waits until it has
+# finished booting before installing the app.
+xcrun simctl bootstatus "$DEVICE_ID" -b
 
 echo "Using simulator: $DEVICE_ID"
 

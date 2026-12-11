@@ -860,6 +860,7 @@ dependencies = [
  "rusqlite",
  "sqlite-plugin",
  "static_assertions",
+ "tempfile",
  "tokio",
 ]
 

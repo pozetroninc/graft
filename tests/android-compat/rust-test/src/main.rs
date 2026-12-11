@@ -13,6 +13,7 @@ use std::ffi::CString;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use graft::core::commit_hash::CommitHash;
 use graft::core::page::Page;
 use graft::core::page_count::PageCount;
 use graft::core::{CommitHashBuilder, LogId};
@@ -50,11 +51,7 @@ impl TestRuntime {
         // Keep the tokio runtime alive by leaking it (this is a short-lived test binary).
         std::mem::forget(tokio_rt);
 
-        TestRuntime {
-            runtime,
-            remote,
-            vfs_name: None,
-        }
+        TestRuntime { runtime, remote, vfs_name: None }
     }
 
     fn spawn_peer(&self) -> Self {
@@ -233,9 +230,16 @@ fn test_commit_hash_verification() -> TestResult {
         let hash3 = builder3.build();
         assert_ne!(hash1, hash3, "different data should produce different hash");
 
-        // Verify hash serialization roundtrip
+        // Verify hash serialization roundtrip: the base58 encoding must decode
+        // back to the same hash, and different hashes must encode differently.
         let pretty = hash1.pretty();
-        assert!(!pretty.is_empty(), "pretty-printed hash should not be empty");
+        let decoded: CommitHash = pretty.parse().expect("encoded hash should parse");
+        assert_eq!(decoded, hash1, "decoded hash should equal the original");
+        assert_ne!(
+            pretty,
+            hash3.pretty(),
+            "different hashes should encode differently"
+        );
     }) {
         Ok(()) => TestResult {
             name,

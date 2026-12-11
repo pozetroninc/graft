@@ -192,6 +192,22 @@ jobs:
           local-cache: true
           add-to-path: true
 
+      # std's File::try_lock, which fjall uses for its database lock, only
+      # supports Android from Rust 1.98. The graft crate's build script rejects
+      # older toolchains too; this fails the job before anything is compiled.
+      - name: Require Rust 1.98+ for Android
+        if: matrix.platform.artifact-name == 'dynamic-android'
+        run: |
+          set -euo pipefail
+          version="$(rustc --version | awk '{print $2}')"
+          major="$(echo "$version" | cut -d. -f1)"
+          minor="$(echo "$version" | cut -d. -f2)"
+          if [ "$major" -lt 2 ] && [ "$minor" -lt 98 ]; then
+            echo "::error::Rust $version is too old for Android targets (need 1.98 or newer)" >&2
+            exit 1
+          fi
+          echo "Rust $version"
+
       - name: Configure Android CC
         if: matrix.platform.artifact-name == 'dynamic-android'
         run: |

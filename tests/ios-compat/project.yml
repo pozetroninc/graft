@@ -20,9 +20,12 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.orbitinghail.graft.test
         GENERATE_INFOPLIST_FILE: "YES"
         SWIFT_OBJC_BRIDGING_HEADER: GraftTest/BridgingHeader.h
-        SUPPORTED_PLATFORMS: "iphonesimulator iphoneos"
+        # Simulator only: the app links the arm64 simulator build of
+        # libgraft_ext.a (see LIBRARY_SEARCH_PATHS) and is not signed, so a
+        # device build could neither link nor install.
+        SUPPORTED_PLATFORMS: iphonesimulator
         SUPPORTS_MACCATALYST: "NO"
-        SDKROOT: iphoneos
+        SDKROOT: iphonesimulator
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/../../target/aarch64-apple-ios-sim/release"

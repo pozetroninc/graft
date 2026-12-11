@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,15 +46,10 @@ class MainActivity : ComponentActivity() {
 fun TestScreen() {
     var results by remember { mutableStateOf("Running tests...") }
     var allPassed by remember { mutableStateOf<Boolean?>(null) }
+    val cacheDir = LocalContext.current.cacheDir
 
     LaunchedEffect(Unit) {
-        val output = withContext(Dispatchers.IO) {
-            try {
-                GraftBridge.runTests()
-            } catch (e: Exception) {
-                "ERROR: ${e.message}\n\n${e.stackTraceToString()}"
-            }
-        }
+        val output = withContext(Dispatchers.IO) { TestSuite.run(cacheDir) }
         results = output
         allPassed = output.contains("ALL TESTS PASSED")
     }

@@ -22,6 +22,7 @@ graft-sqlite = { path = "../../../crates/graft-sqlite" }
 graft-tracing = { path = "../../../crates/graft-tracing" }
 
 bytes = "1"
+fjall = "3"
 precept = { version = "0.3.0", features = ["enabled"] }
 rand = "0.10"
 rusqlite = { version = "0.38", features = ["bundled"] }

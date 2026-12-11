@@ -835,6 +835,7 @@ name = "graft-android-test"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fjall",
  "graft",
  "graft-sqlite",
  "graft-tracing",

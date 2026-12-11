@@ -1,0 +1,105 @@
+name: Android compatibility
+
+# Builds the Android compatibility tests (tests/android-compat) and runs them
+# on emulators. This lives in its own workflow, separate from CI, so that it
+# can be left out of the required checks (or marked continue-on-error below)
+# if emulator flakiness makes it unsuitable as a merge gate.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CLICOLOR: 1
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android tests (x86_64 emulator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Uncomment to keep failures of this job from failing the workflow.
+    # continue-on-error: true
+    steps:
+      # std's File::try_lock, which fjall uses for its database lock, only
+      # supports Android from Rust 1.98. build.sh and the graft crate's build
+      # script both reject older toolchains.
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          token: ${{secrets.GITHUB_TOKEN}}
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          workspaces: |
+            . -> target
+            tests/android-compat/rust-test -> target
+            tests/android-compat/jni-bridge -> target
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27d
+          local-cache: true
+
+      - name: Build test binaries, JNI bridge and extension
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          TARGET: x86_64-linux-android
+        run: ./tests/android-compat/build.sh
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build the Android test app
+        working-directory: tests/android-compat
+        run: ./gradlew --no-daemon :app:assembleDebug -Pgraft.abis=x86_64
+
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # API 24 is the app's minSdk (graft.minSdk in gradle.properties).
+      - name: Run tests on API 24
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 24
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
+          script: |
+            ./tests/android-compat/run-on-emulator.sh
+            ./tests/android-compat/run-app-on-emulator.sh
+
+      - name: Run tests on API 35
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
+          script: |
+            ./tests/android-compat/run-on-emulator.sh
+            ./tests/android-compat/run-app-on-emulator.sh
