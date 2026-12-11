@@ -17,7 +17,6 @@ env:
 
 permissions:
   contents: read
-  checks: write
 
 jobs:
   skip-check:
@@ -32,15 +31,21 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     needs: skip-check
+    permissions:
+      contents: read
+      # the clippy action reports its results as a check run
+      checks: write
     if: needs.skip-check.outputs.should_skip != 'true'
     steps:
       - name: system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
+        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
         with:
           packages: clang libclang-dev llvm libncurses-dev build-essential libreadline-dev
           version: 1.0
 
       - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
+        with:
+          just-version: "1.59.0"
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -55,7 +60,14 @@ jobs:
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
 
       - name: Install Nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+        run: |
+          set -euo pipefail
+          curl -LsSf -o "$RUNNER_TEMP/nextest.tar.gz" "https://get.nexte.st/${NEXTEST_VERSION}/linux"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check --strict
+          tar zxf "$RUNNER_TEMP/nextest.tar.gz" -C /usr/local/bin
 
       - name: Cargo fmt
         run: cargo fmt --check
@@ -70,7 +82,7 @@ jobs:
         run: cargo test --doc
 
       - name: Cache SQLite
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/sqlite-*/sqlite3
           key: ${{ runner.os }}-sqlite3-${{ hashFiles('tasks/sqlite/*') }}

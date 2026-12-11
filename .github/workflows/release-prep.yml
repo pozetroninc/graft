@@ -9,6 +9,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job declares the permissions it needs.
+permissions: {}
+
 jobs:
   validate:
     name: Compute release version
@@ -52,10 +55,12 @@ jobs:
 
       - name: Validate crate versions
         shell: bash
+        env:
+          STEPS_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
 
-          EXPECTED_VERSION="${{ steps.version.outputs.version }}"
+          EXPECTED_VERSION="${STEPS_VERSION}"
           CRATES=(
             graft
             graft-sqlite
@@ -75,11 +80,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Installed directly, not through a caching action: release artifacts
+      # must not be built from a cache that another run could have written.
       - name: system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: clang libclang-dev llvm libncurses-dev build-essential libreadline-dev
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm libncurses-dev build-essential libreadline-dev
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -158,12 +164,13 @@ jobs:
         shell: bash
 
     steps:
+      # Installed directly, not through a caching action: release artifacts
+      # must not be built from a cache that another run could have written.
       - name: system dependencies
         if: startsWith(matrix.platform.runs-on, 'ubuntu')
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: libclang-dev clang gcc-aarch64-linux-gnu
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev clang gcc-aarch64-linux-gnu
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -184,12 +191,12 @@ jobs:
 
       - name: Setup Android NDK
         if: matrix.platform.artifact-name == 'dynamic-android'
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
         id: setup-ndk
         with:
           ndk-version: r27d
           link-to-sdk: true
-          local-cache: true
+          local-cache: false
           add-to-path: true
 
       - name: Configure Android CC
@@ -272,20 +279,27 @@ jobs:
           token: ${{secrets.GITHUB_TOKEN}}
           persist-credentials: false
 
+      # Installed directly, not through a caching action: release artifacts
+      # must not be built from a cache that another run could have written.
       - name: system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: tree
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tree
 
       - name: Install just
         uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
+        with:
+          just-version: "1.59.0"
 
       - name: Install sqlite-dist
+        env:
+          SQLITE_DIST_SHA256: 0d8bbd6e7af901d3b6c450d9daf51335c6c23ff5ec2905aaa0b523401979e3bd
         run: |
           # curl -L https://github.com/asg017/sqlite-dist/releases/download/v0.0.1-alpha.17/sqlite-dist-x86_64-unknown-linux-gnu.tar.xz \
           #   | tar xfJ - --strip-components 1 sqlite-dist-x86_64-unknown-linux-gnu/sqlite-dist
-          curl -L https://github.com/carlsverre/sqlite-dist/releases/download/v0.1.0-prerelease.1/sqlite-dist > sqlite-dist
+          set -euo pipefail
+          curl -LsSf -o sqlite-dist https://github.com/carlsverre/sqlite-dist/releases/download/v0.1.0-prerelease.1/sqlite-dist
+          echo "${SQLITE_DIST_SHA256}  sqlite-dist" | sha256sum --check --strict
           chmod +x sqlite-dist
 
       - name: Download dynamic artifacts
@@ -311,9 +325,10 @@ jobs:
           mv builds/x86_64-linux-android/release/libgraft_ext.so          dist/android-x86_64/libgraft_ext.so
 
       - name: Run SQLite dist
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION=${{ needs.validate.outputs.version }}
-          ./sqlite-dist ./sqlite-dist.toml --input dist/ --output distx/ --version ${VERSION}
+          ./sqlite-dist ./sqlite-dist.toml --input dist/ --output distx/ --version "${VERSION}"
 
       - name: Download apple-universal libgraft_ext.xcframework artifact
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -325,8 +340,10 @@ jobs:
         run: just run package-archives
 
       - name: Add metadata to distx
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          echo "${{ needs.validate.outputs.version }}" > distx/version
+          echo "${VERSION}" > distx/version
 
       - name: Print distribution tree
         run: tree distx/

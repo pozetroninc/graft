@@ -22,13 +22,23 @@ concurrency:
   group: release-publish
   cancel-in-progress: true
 
+# Every job declares the permissions it needs.
+permissions: {}
+
 jobs:
   notify:
-    # Only continue if the upstream workflow finished without errors
-    # Or if this was a manual dispatch
+    # Only continue for a manual dispatch, or when the upstream workflow
+    # finished without errors AND was started by a push to a branch of this
+    # repository. A pull request from a fork can also produce a completed
+    # "Prepare release" run on a branch named release/**; such a run must
+    # never reach the publishing job.
     if: |
-      github.event.workflow_run.conclusion == 'success'
-      || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
+      || (
+        github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-24.04
     permissions:
       checks: write
@@ -38,31 +48,53 @@ jobs:
     steps:
       - name: Configure Release
         id: config
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
         run: |
-          case "${{ github.event_name }}" in
+          set -euo pipefail
+          case "$EVENT_NAME" in
             workflow_run)
-              echo "head_sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
-              echo "run_id=${{ github.event.workflow_run.id }}" >> "$GITHUB_OUTPUT"
+              head_sha="$RUN_HEAD_SHA"
+              run_id="$RUN_ID"
               ;;
             workflow_dispatch)
-              echo "head_sha=${{ inputs.head_sha }}" >> "$GITHUB_OUTPUT"
-              echo "run_id=${{ inputs.run_id }}" >> "$GITHUB_OUTPUT"
+              head_sha="$INPUT_HEAD_SHA"
+              run_id="$INPUT_RUN_ID"
               ;;
             *)
               echo "ERROR: unsupported github event"
-              echo "event: ${{ github.event_name }}"
+              echo "event: $EVENT_NAME"
               exit 1
               ;;
           esac
 
+          if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::head_sha must be a full 40-character commit hash" >&2
+            exit 1
+          fi
+          if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_id must be a number" >&2
+            exit 1
+          fi
+
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
       - name: Update summary
+        env:
+          HEAD_SHA: ${{ steps.config.outputs.head_sha }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
         run: |
-          echo 'Triggered by commit: ${{ steps.config.outputs.head_sha }}' >> $GITHUB_STEP_SUMMARY
-          echo 'Run ID: ${{ steps.config.outputs.run_id }}' >> $GITHUB_STEP_SUMMARY
-          echo >> $GITHUB_STEP_SUMMARY
-          COMMIT_URL="https://github.com/orbitinghail/graft/commit/${{ steps.config.outputs.head_sha }}"
+          echo "Triggered by commit: $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Run ID: $RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          COMMIT_URL="https://github.com/orbitinghail/graft/commit/$HEAD_SHA"
           echo "Commit: $COMMIT_URL" >>"$GITHUB_STEP_SUMMARY"
-          RUN_URL="https://github.com/orbitinghail/graft/actions/runs/${{ steps.config.outputs.run_id }}"
+          RUN_URL="https://github.com/orbitinghail/graft/actions/runs/$RUN_ID"
           echo "Run: $RUN_URL" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Post GitHub check
@@ -110,6 +142,10 @@ jobs:
           repositories: |
             graft
             Graft.swift
+          # Only what this job uses the token for: pushing the release tag
+          # and dispatching the Graft.swift update workflow.
+          permission-contents: write
+          permission-actions: write
 
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -117,6 +153,9 @@ jobs:
           ref: ${{ needs.notify.outputs.head_sha }}
           fetch-tags: true
           fetch-depth: 0
+          # The token is passed to the one step that pushes, so that it is not
+          # left in .git/config for the publishing steps that follow.
+          persist-credentials: false
 
       - name: Download distx artifact from the 'Prepare release' run
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -131,6 +170,13 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(cat distx/version)
+
+          # The version comes from a build artifact; check its shape before
+          # it is used in a tag name or a publish command.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::distx/version does not hold a valid release version" >&2
+            exit 1
+          fi
 
           echo "version=$VERSION" >>"$GITHUB_OUTPUT"
           if [[ "$VERSION" == *-rc* ]]; then
@@ -154,6 +200,7 @@ jobs:
         with:
           node-version: "latest"
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -162,27 +209,36 @@ jobs:
           cache-dependency-glob: ""
 
       - name: Install Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.4.7"
 
       - name: Get GitHub Bot User ID
         id: get-bot-id
-        run: echo "bot-id=$(gh api "/users/${{ steps.app-token.outputs.app-slug }}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
+        run: echo "bot-id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
 
       - name: Configure git
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.get-bot-id.outputs.bot-id }}
         run: |
-          git config --global user.name '${{ steps.app-token.outputs.app-slug }}[bot]'
-          git config --global user.email '${{ steps.get-bot-id.outputs.bot-id }}+${{ steps.app-token.outputs.app-slug }}[bot]@users.noreply.github.com'
+          git config --global user.name "${APP_SLUG}[bot]"
+          git config --global user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
 
       - name: Push git tag
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          TAG_NAME="v${{ steps.meta.outputs.version }}"
+          TAG_NAME="v${VERSION}"
           git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
-          git push origin "$TAG_NAME"
+          auth="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push origin "$TAG_NAME"
 
       - name: Update GitHub Release
         uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
@@ -207,10 +263,11 @@ jobs:
           done
 
       - name: Publish NPM Packages
+        env:
+          VERSION_TAG: ${{ steps.meta.outputs.version-tag }}
         run: |
-          VERSION_TAG="--tag ${{ steps.meta.outputs.version-tag }}"
           for file in distx/npm/*; do
-            npm publish --access public $VERSION_TAG "$file"
+            npm publish --access public --tag "$VERSION_TAG" "$file"
           done
 
       - name: Publish Ruby Packages
