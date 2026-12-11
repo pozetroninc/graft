@@ -9,7 +9,7 @@ use tracing::Instrument;
 use tryiter::TryIteratorExt;
 
 use crate::{
-    GraftErr,
+    GraftErr, LogicalErr,
     remote::Remote,
     rt::{
         action::{Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit},
@@ -35,6 +35,7 @@ struct RuntimeInner {
     tokio: tokio::runtime::Handle,
     storage: Arc<FjallStorage>,
     remote: Arc<Remote>,
+    require_leaf_hashes: bool,
 }
 
 impl Runtime {
@@ -44,6 +45,7 @@ impl Runtime {
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         autosync: Option<Duration>,
+        require_leaf_hashes: bool,
     ) -> Runtime {
         // spin up background tasks as needed
         if let Some(interval) = autosync {
@@ -53,11 +55,16 @@ impl Runtime {
             tokio_rt.spawn(supervise(
                 storage.clone(),
                 remote.clone(),
-                AutosyncTask::new(ticker),
+                AutosyncTask::new(ticker, require_leaf_hashes),
             ));
         }
         Runtime {
-            inner: Arc::new(RuntimeInner { tokio: tokio_rt, storage, remote }),
+            inner: Arc::new(RuntimeInner {
+                tokio: tokio_rt,
+                storage,
+                remote,
+                require_leaf_hashes,
+            }),
         }
     }
 
@@ -65,35 +72,60 @@ impl Runtime {
         &self.inner.storage
     }
 
-    pub(crate) fn read_page(&self, snapshot: &Snapshot, pageidx: PageIdx) -> Result<Page> {
-        let reader = self.storage().read();
-        if let Some(commit) = reader.search_page(snapshot, pageidx)? {
-            let idx = commit
-                .segment_idx()
-                .expect("BUG: commit claims to contain pageidx");
+    /// Test-only: expose storage for page corruption tests.
+    #[cfg(feature = "testutil")]
+    pub fn storage_for_test(&self) -> &FjallStorage {
+        &self.inner.storage
+    }
 
-            if let Some(page) = reader.read_page(idx.sid().clone(), pageidx)? {
+    pub(crate) fn read_page(&self, snapshot: &Snapshot, pageidx: PageIdx) -> Result<Page> {
+        // Older commits can hold pages beyond a later, smaller page count.
+        if !snapshot.page_count.contains(pageidx) {
+            return Ok(Page::EMPTY);
+        }
+        let reader = self.storage().read();
+        let Some((key, leaf)) = reader.search_page_version(snapshot, pageidx)? else {
+            return Ok(Page::EMPTY);
+        };
+        if let Some(sid) = &leaf.sid
+            && let Some(page) = reader.read_page(sid.clone(), pageidx)?
+        {
+            crate::core::LeafHashIndex::verify_hash(sid, pageidx, &page, leaf.hash)?;
+            return Ok(page);
+        }
+
+        let stored = reader.commit_header(&key)?;
+        let commit = &stored.header;
+        let idx = commit
+            .nonempty_segment()
+            .ok_or(LogicalErr::InvalidMerkleCommit { commit: key })?;
+        let hashes = stored.page_hashes();
+        if !stored.verified {
+            // An unverified row was stored without a checked binding. Apply
+            // the log's policy and check any inline index before trusting it.
+            commit.verify_leaf_index(reader.required_from(
+                snapshot,
+                &commit.log,
+                self.inner.require_leaf_hashes,
+            )?)?;
+            if let Some(page) = reader.read_page(idx.sid.clone(), pageidx)? {
+                hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
                 return Ok(page);
             }
-
-            // fallthrough to loading the page from the remote
-            let range = idx
-                .frame_for_pageidx(pageidx)
-                .expect("BUG: no frame for pageidx");
-
-            // fetch the segment frame containing the page
-            self.run_action(FetchSegment { range })?;
-
-            // now that we've fetched the segment, read the page again using a
-            // fresh storage reader
-            Ok(self
-                .storage()
-                .read()
-                .read_page(idx.sid.clone(), pageidx)?
-                .expect("BUG: page not found after fetching"))
-        } else {
-            Ok(Page::EMPTY)
+        } else if leaf.sid.as_ref() != Some(&idx.sid) {
+            return Err(LogicalErr::MissingLeafHash { sid: idx.sid.clone(), pageidx }.into());
         }
+
+        let range = idx
+            .frame_for_pageidx(pageidx)
+            .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+        self.run_action(FetchSegment { range, leaf_hashes: hashes.clone() })?;
+        let reader = self.storage().read();
+        let page = reader
+            .read_page(idx.sid.clone(), pageidx)?
+            .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+        hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
+        Ok(page)
     }
 
     fn run_action<A: Action>(&self, action: A) -> Result<()> {
@@ -134,7 +166,10 @@ impl Runtime {
 // volume methods
 impl Runtime {
     pub fn volume_iter(&self) -> impl Iterator<Item = Result<Volume>> {
-        self.storage().read().iter_volumes().map_err(GraftErr::from)
+        let reader = self.storage().read();
+        reader
+            .iter_volumes()
+            .map(move |volume| Ok(reader.with_log_boundary(volume?)?))
     }
 
     pub fn volume_exists(&self, vid: &VolumeId) -> Result<bool> {
@@ -158,17 +193,22 @@ impl Runtime {
 
     /// creates a new volume by forking an existing logref
     pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>> {
-        Ok(self.storage().volume_from_logref(logref)?)
+        Ok(self
+            .storage()
+            .volume_from_logref(logref, self.inner.require_leaf_hashes)?)
     }
 
     /// creates a new volume by forking an existing snapshot
     pub fn volume_from_snapshot(&self, snapshot: &Snapshot) -> Result<Volume> {
-        Ok(self.storage().volume_from_snapshot(snapshot)?)
+        Ok(self
+            .storage()
+            .volume_from_snapshot(snapshot, self.inner.require_leaf_hashes)?)
     }
 
     /// retrieves an existing volume. returns `LogicalErr::VolumeNotFound` if missing
     pub fn volume_get(&self, vid: &VolumeId) -> Result<Volume> {
-        Ok(self.storage().read().volume(vid)?)
+        let reader = self.storage().read();
+        Ok(reader.with_log_boundary(reader.volume(vid)?)?)
     }
 
     /// removes a volume but leaves the underlying logs in place
@@ -178,8 +218,13 @@ impl Runtime {
 
     /// fetches the latest changes to the remote and then pulls them into the volume
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
+        // One push or pull at a time per volume, so a pull never recovers a
+        // push that is still in flight.
+        let sync_lock = self.storage().volume_sync_lock(&vid);
+        let _sync_guard = self.inner.tokio.block_on(sync_lock.lock());
         let volume = self.inner.storage.read().volume(&vid)?;
-        self.fetch_log(volume.remote, None)?;
+        self.fetch_log(volume.remote.clone(), None, None)?;
+
         if volume.pending_commit.is_some() {
             self.storage().read_write().recover_pending_commit(&vid)?;
         }
@@ -190,7 +235,10 @@ impl Runtime {
     }
 
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
-        self.run_action(RemoteCommit { vid })
+        self.run_action(RemoteCommit {
+            vid,
+            require_leaf_hashes: self.inner.require_leaf_hashes,
+        })
     }
 
     pub fn volume_status(&self, vid: &VolumeId) -> Result<VolumeStatus> {
@@ -218,8 +266,22 @@ impl Runtime {
 
 // log methods
 impl Runtime {
-    pub fn fetch_log(&self, log: LogId, max_lsn: Option<LSN>) -> Result<()> {
-        self.run_action(FetchLog { log, max_lsn })
+    pub fn fetch_log(
+        &self,
+        log: LogId,
+        max_lsn: Option<LSN>,
+        leaf_hash_min_lsn: Option<LSN>,
+    ) -> Result<()> {
+        let effective_min = if self.inner.require_leaf_hashes {
+            Some(LSN::FIRST)
+        } else {
+            leaf_hash_min_lsn
+        };
+        self.run_action(FetchLog {
+            log,
+            max_lsn,
+            leaf_hash_min_lsn: effective_min,
+        })
     }
 
     pub fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>> {
@@ -263,7 +325,44 @@ impl Runtime {
     }
 
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
-        self.run_action(HydrateSnapshot { snapshot })
+        self.run_action(HydrateSnapshot {
+            snapshot,
+            require_leaf_hashes: self.inner.require_leaf_hashes,
+        })
+    }
+
+    /// Verify commit bindings and the leaf hashes of visible cached pages.
+    pub fn verify_snapshot_commit_hashes(&self, snapshot: &Snapshot) -> Result<()> {
+        let reader = self.storage().read();
+        let mut remaining = snapshot
+            .page_count
+            .last_pageidx()
+            .map(|last| PageSet::from_range(PageIdx::FIRST..=last))
+            .unwrap_or_default();
+        for commit in reader.commits(snapshot) {
+            let commit = commit?;
+            // One policy for every commit: strict mode or the log's boundary
+            // for remote logs, and any claimed binding on the local log.
+            commit.verify_leaf_index(reader.required_from(
+                snapshot,
+                &commit.log,
+                self.inner.require_leaf_hashes,
+            )?)?;
+            let Some(idx) = commit.nonempty_segment() else {
+                continue;
+            };
+            let visible = remaining.cut(&idx.pageset);
+            if commit.leaf_hashes.is_empty() {
+                continue;
+            }
+            for pageidx in visible.iter() {
+                let page = reader
+                    .read_page(idx.sid.clone(), pageidx)?
+                    .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+                commit.leaf_hashes.verify_page(&idx.sid, pageidx, &page)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -295,6 +394,7 @@ mod tests {
             remote.clone(),
             storage,
             Some(Duration::from_secs(1)),
+            false,
         );
 
         let remote_log = LogId::random();
@@ -336,6 +436,7 @@ mod tests {
             remote.clone(),
             storage,
             Some(Duration::from_secs(1)),
+            false,
         );
 
         // open the same remote log in the second runtime
@@ -401,5 +502,87 @@ mod tests {
             }
         });
         tokio_rt.block_on(task).unwrap();
+    }
+
+    /// A stored row that lost its leaf index at or after the log's boundary is
+    /// refused by ordinary reads, hydrate and audit alike, in default mode. A
+    /// row whose inline index does not match its commit hash is not trusted.
+    #[test]
+    fn unverified_rows_follow_the_log_policy() {
+        use crate::core::{commit::LeafHashIndex, compute_leaf_hash, lsn::LSN};
+        use crate::{GraftErr, LogicalErr, pageidx};
+
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .start_paused(true)
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(
+            tokio_rt.handle().clone(),
+            remote.clone(),
+            storage.clone(),
+            None,
+            false,
+        );
+        let log = LogId::random();
+        let vid = runtime
+            .volume_open(None, None, Some(log.clone()))
+            .unwrap()
+            .vid;
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        writer
+            .write_page(pageidx!(1), Page::test_filled(0xAA))
+            .unwrap();
+        writer.commit().unwrap();
+        runtime.volume_push(vid.clone()).unwrap();
+
+        let reader = runtime.volume_reader(vid.clone()).unwrap();
+        let snapshot = reader.snapshot().clone();
+        reader.read_page(pageidx!(1)).unwrap();
+        runtime.verify_snapshot_commit_hashes(&snapshot).unwrap();
+        let genuine = runtime.get_commit(&log, LSN::FIRST).unwrap().unwrap();
+
+        // The push established the boundary at LSN 1. Rewrite the stored row
+        // without its leaf index.
+        let mut batch = storage.batch();
+        batch.write_commit(
+            genuine
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::default())
+                .with_leaf_hashes_required(false),
+        );
+        batch.commit().unwrap();
+        let missing = |result: Result<(), GraftErr>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. }))
+                ),
+                "{result:?}"
+            );
+        };
+        missing(reader.read_page(pageidx!(1)).map(|_| ()));
+        missing(runtime.snapshot_hydrate(snapshot.clone()));
+        missing(runtime.verify_snapshot_commit_hashes(&snapshot));
+
+        // Rewrite it with an inline index describing other bytes, and cache
+        // those bytes.
+        let other = Page::test_filled(0x77);
+        let leaf = compute_leaf_hash(pageidx!(1), &other);
+        let sid = genuine.segment_idx().unwrap().sid().clone();
+        let mut batch = storage.batch();
+        batch.write_commit(genuine.with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), leaf)])));
+        batch.write_page(sid, pageidx!(1), other);
+        batch.commit().unwrap();
+        let result = reader.read_page(pageidx!(1));
+        assert!(
+            matches!(
+                result,
+                Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+            ),
+            "{result:?}"
+        );
     }
 }

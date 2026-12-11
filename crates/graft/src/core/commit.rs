@@ -1,14 +1,180 @@
 use std::ops::{Deref, DerefMut, Range, RangeInclusive};
 
 use bilrost::Message;
+use bytes::Bytes;
 use itertools::Itertools;
-use splinter_rs::Splinter;
+use splinter_rs::{Optimizable, PartitionRead, PartitionWrite, Splinter};
 use thin_vec::ThinVec;
 
+use crate::LogicalErr;
 use crate::core::{
-    LogId, PageCount, PageIdx, SegmentId, commit_hash::CommitHash, logref::LogRef, lsn::LSN,
+    LogId, PageCount, PageIdx, SegmentId,
+    commit_hash::{
+        Blake3Algorithm, CommitHash, CommitHashBuilder, CommitMetadata, compute_leaf_hash,
+        compute_merkle_node,
+    },
+    logref::LogRef,
+    lsn::LSN,
+    page::Page,
     pageset::PageSet,
 };
+use crate::derive_newtype_proxy;
+
+/// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
+const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
+
+/// A compact sorted index of per-page leaf hashes.
+///
+/// Stored as a flat byte buffer where each entry is 36 bytes:
+/// 4 bytes (PageIdx in big-endian) + 32 bytes (BLAKE3 leaf hash).
+/// Entries are sorted by PageIdx, enabling O(log n) lookup via binary search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeafHashIndex {
+    /// Flat byte buffer: each entry is 4 bytes (pageidx BE) + 32 bytes (hash).
+    data: Bytes,
+}
+
+impl LeafHashIndex {
+    /// Builds a `LeafHashIndex` from a slice of (PageIdx, hash) pairs.
+    ///
+    /// The input entries must already be sorted by PageIdx (this is guaranteed
+    /// when coming from `CommitHashBuilder` which enforces page ordering).
+    pub fn new(entries: &[(PageIdx, [u8; 32])]) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        let mut buf = Vec::with_capacity(entries.len() * LEAF_HASH_ENTRY_SIZE);
+        for (pageidx, hash) in entries {
+            buf.extend_from_slice(&pageidx.to_u32().to_be_bytes());
+            buf.extend_from_slice(hash);
+        }
+        Self { data: Bytes::from(buf) }
+    }
+
+    /// Looks up the leaf hash for the given page index using binary search.
+    /// Returns `None` if the page index is not in the index.
+    pub fn get(&self, pageidx: PageIdx) -> Option<[u8; 32]> {
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        let target = pageidx.to_u32();
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let offset = mid * LEAF_HASH_ENTRY_SIZE;
+            let entry_pageidx =
+                u32::from_be_bytes(self.data[offset..offset + 4].try_into().unwrap());
+            match entry_pageidx.cmp(&target) {
+                std::cmp::Ordering::Equal => {
+                    let hash_start = offset + 4;
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(&self.data[hash_start..hash_start + 32]);
+                    return Some(hash);
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn verify_page(
+        &self,
+        sid: &SegmentId,
+        pageidx: PageIdx,
+        page: &Page,
+    ) -> Result<(), LogicalErr> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let expected = self
+            .get(pageidx)
+            .ok_or_else(|| LogicalErr::MissingLeafHash { sid: sid.clone(), pageidx })?;
+        Self::verify_hash(sid, pageidx, page, expected)
+    }
+
+    pub(crate) fn verify_hash(
+        sid: &SegmentId,
+        pageidx: PageIdx,
+        page: &Page,
+        expected: [u8; 32],
+    ) -> Result<(), LogicalErr> {
+        let actual = compute_leaf_hash(pageidx, page);
+        if expected != actual {
+            return Err(LogicalErr::PageIntegrity {
+                sid: sid.clone(),
+                pageidx,
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if the index contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Returns the number of entries in the index.
+    pub fn len(&self) -> usize {
+        self.data.len() / LEAF_HASH_ENTRY_SIZE
+    }
+
+    /// Iterates over all (PageIdx, hash) entries in sorted order.
+    pub fn iter(&self) -> impl Iterator<Item = (PageIdx, [u8; 32])> + '_ {
+        (0..self.len()).map(move |i| {
+            let offset = i * LEAF_HASH_ENTRY_SIZE;
+            let pageidx_raw = u32::from_be_bytes(self.data[offset..offset + 4].try_into().unwrap());
+            let pageidx = PageIdx::try_new(pageidx_raw).expect("valid PageIdx in LeafHashIndex");
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&self.data[offset + 4..offset + LEAF_HASH_ENTRY_SIZE]);
+            (pageidx, hash)
+        })
+    }
+}
+
+derive_newtype_proxy!(
+    newtype (LeafHashIndex)
+    with empty value (LeafHashIndex::default())
+    with proxy type (Bytes) and encoding (bilrost::encoding::General)
+    with sample value ({
+        LeafHashIndex::new(&[
+            (PageIdx::try_new(1).unwrap(), [0xAA; 32]),
+            (PageIdx::try_new(2).unwrap(), [0xBB; 32]),
+        ])
+    })
+    into_proxy(&self) {
+        self.data.clone()
+    }
+    from_proxy(&mut self, proxy) {
+        if proxy.len() % LEAF_HASH_ENTRY_SIZE != 0 {
+            return Err(bilrost::DecodeErrorKind::InvalidValue);
+        }
+        // Validate entries are strictly sorted by PageIdx. An unsorted index
+        // would cause binary search to silently miss entries, bypassing
+        // per-page integrity checks.
+        let entry_count = proxy.len() / LEAF_HASH_ENTRY_SIZE;
+        let mut prev_pidx = 0;
+        for i in 0..entry_count {
+            let offset = i * LEAF_HASH_ENTRY_SIZE;
+            let pidx = u32::from_be_bytes([
+                proxy[offset],
+                proxy[offset + 1],
+                proxy[offset + 2],
+                proxy[offset + 3],
+            ]);
+            if pidx <= prev_pidx {
+                return Err(bilrost::DecodeErrorKind::InvalidValue);
+            }
+            prev_pidx = pidx;
+        }
+        *self = LeafHashIndex { data: proxy };
+        Ok(())
+    }
+);
 
 /// A Commit tracks which pages have changed in a volume at a particular point in time (LSN).
 /// A commit's `SegmentIdx` may be omitted if only the Volume's `PageCount` has changed.
@@ -45,6 +211,16 @@ pub struct Commit {
     /// If this commit is a checkpoint, it will store its own LSN in this field.
     #[bilrost(7)]
     pub checkpoints: ThinVec<LSN>,
+
+    /// Per-page leaf hashes for read-path integrity verification.
+    /// Empty for legacy commits created before this feature was added.
+    #[bilrost(8)]
+    pub leaf_hashes: LeafHashIndex,
+
+    /// Establishes the per-log Merkle requirement at this LSN, including
+    /// for this commit. Readers remember the boundary across fetches.
+    #[bilrost(9)]
+    pub leaf_hashes_required: bool,
 }
 
 impl Commit {
@@ -57,7 +233,202 @@ impl Commit {
             commit_hash: None,
             segment_idx: None,
             checkpoints: Default::default(),
+            leaf_hashes: Default::default(),
+            leaf_hashes_required: false,
         }
+    }
+
+    pub(crate) fn establishes_leaf_hash_boundary(&self) -> bool {
+        self.leaf_hashes_required || !self.leaf_hashes.is_empty()
+    }
+
+    // Earlier writers emitted an empty segment for a page-count-only commit.
+    pub(crate) fn nonempty_segment(&self) -> Option<&SegmentIdx> {
+        self.segment_idx
+            .as_ref()
+            .filter(|idx| !idx.pageset.is_empty())
+    }
+
+    /// A page-count-only commit binds its metadata to the empty Merkle tree.
+    pub(crate) fn check_required_leaf_hashes(
+        &self,
+        min_lsn: Option<LSN>,
+    ) -> Result<(), LogicalErr> {
+        if !self.leaf_hashes.is_empty() {
+            return Ok(());
+        }
+        let Some(min_lsn) = min_lsn
+            .filter(|&min| self.lsn >= min)
+            .or(self.leaf_hashes_required.then_some(self.lsn))
+        else {
+            // Legacy commits may use a different hash scheme.
+            return Ok(());
+        };
+        if self.nonempty_segment().is_some() {
+            return Err(LogicalErr::MissingLeafHashes {
+                log: self.log.clone(),
+                lsn: self.lsn,
+                min_lsn,
+            });
+        }
+        self.check_hash(self.empty_merkle_hash())
+    }
+
+    /// Checks the structure of a commit decoded from remote bytes and
+    /// rebuilds its page set from the entries actually read.
+    ///
+    /// The page set decoder validates only its outer structure, so every
+    /// entry is read once here and the set is replaced with an owned copy.
+    /// Later code can then rely on its cardinality, ordering and iteration
+    /// agreeing with each other. The frame index must partition the page set
+    /// with non-empty frames whose sizes sum without overflow.
+    ///
+    /// Callers at the remote boundary run this under `catch_unwind`, because
+    /// the page set library can panic on a malformed encoding.
+    pub(crate) fn validate_untrusted(&mut self) -> Result<(), &'static str> {
+        let Some(idx) = self.segment_idx.as_mut() else {
+            return Ok(());
+        };
+        let mut owned = Splinter::default();
+        let mut previous = 0u32;
+        for value in idx.pageset.splinter().iter() {
+            if value <= previous {
+                return Err("page set is not strictly increasing from 1");
+            }
+            previous = value;
+            owned.insert(value);
+        }
+        owned.optimize();
+        idx.pageset = PageSet::from(owned);
+
+        if idx.pageset.is_empty() {
+            return if idx.frames.is_empty() {
+                Ok(())
+            } else {
+                Err("frames without pages")
+            };
+        }
+        let mut total = 0u64;
+        let mut last = None;
+        for frame in &idx.frames {
+            if frame.frame_size == 0 {
+                return Err("empty frame");
+            }
+            total = total
+                .checked_add(frame.frame_size)
+                .ok_or("frame sizes overflow")?;
+            if last.is_some_and(|last| frame.last_pageidx <= last) {
+                return Err("frames are not strictly increasing");
+            }
+            if !idx.pageset.contains(frame.last_pageidx) {
+                return Err("frame ends on a page outside the page set");
+            }
+            last = Some(frame.last_pageidx);
+        }
+        if last != idx.pageset.last() {
+            return Err("frames do not cover the page set");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_leaf_index(&self, min_lsn: Option<LSN>) -> Result<(), LogicalErr> {
+        if self.leaf_hashes.is_empty() {
+            return self.check_required_leaf_hashes(min_lsn);
+        }
+        self.check_hash(self.merkle_hash()?)
+    }
+
+    /// Computes the Merkle commit hash for this commit's identity from its
+    /// leaf index, after checking that the index matches the segment.
+    fn merkle_hash(&self) -> Result<CommitHash, LogicalErr> {
+        let invalid = || LogicalErr::InvalidMerkleCommit { commit: self.logref() };
+        let segment = self.nonempty_segment().ok_or_else(invalid)?;
+        let count = segment.page_count();
+        if count.to_usize() != self.leaf_hashes.len() {
+            return Err(invalid());
+        }
+        // A push never includes pages beyond the commit's own page count.
+        if segment
+            .pageset
+            .last()
+            .is_some_and(|last| !self.page_count.contains(last))
+        {
+            return Err(invalid());
+        }
+        let mut nodes = Vec::with_capacity(self.leaf_hashes.len());
+        for (pageidx, (leaf_idx, hash)) in segment.pageset.iter().zip(self.leaf_hashes.iter()) {
+            if pageidx != leaf_idx {
+                return Err(invalid());
+            }
+            nodes.push(compute_merkle_node(pageidx, &hash));
+        }
+        let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&nodes)
+            .root()
+            .ok_or_else(invalid)?;
+        let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
+        Ok(CommitHash::from_root(metadata.as_bytes(), &root))
+    }
+
+    fn empty_merkle_hash(&self) -> CommitHash {
+        CommitHashBuilder::new(self.log.clone(), self.lsn, self.page_count, PageCount::ZERO).build()
+    }
+
+    /// Moves this commit to a new log and LSN, as a fork does.
+    ///
+    /// The commit hash covers the log and LSN, so a Merkle commit gets a new
+    /// hash for its new identity. The leaf hashes do not depend on the
+    /// identity and are kept. The commit is checked under its current identity
+    /// first, so an invalid binding is never carried over. A commit that
+    /// claims a Merkle binding (it has leaf hashes or is flagged as requiring
+    /// them) must have a valid one. A commit without a Merkle binding (local
+    /// or legacy) only changes its log and LSN.
+    ///
+    /// Checkpoint references use the source log's LSNs. Only the commit's own
+    /// checkpoint status carries over.
+    pub(crate) fn rebind(mut self, log: LogId, lsn: LSN) -> Result<Self, LogicalErr> {
+        let bound = if !self.leaf_hashes.is_empty() {
+            self.check_hash(self.merkle_hash()?)?;
+            true
+        } else if self.leaf_hashes_required {
+            self.check_required_leaf_hashes(None)?;
+            true
+        } else {
+            self.nonempty_segment().is_none() && self.commit_hash == Some(self.empty_merkle_hash())
+        };
+        let checkpoint = self.is_checkpoint();
+        self.log = log;
+        self.lsn = lsn;
+        self.checkpoints = if checkpoint {
+            ThinVec::from_iter([lsn])
+        } else {
+            ThinVec::new()
+        };
+        if bound {
+            self.commit_hash = Some(if self.leaf_hashes.is_empty() {
+                self.empty_merkle_hash()
+            } else {
+                self.merkle_hash()?
+            });
+            // Lets audit recheck a rebound page-count-only commit.
+            self.leaf_hashes_required = true;
+        }
+        Ok(self)
+    }
+
+    fn check_hash(&self, actual: CommitHash) -> Result<(), LogicalErr> {
+        let expected = self
+            .commit_hash
+            .as_ref()
+            .ok_or_else(|| LogicalErr::InvalidMerkleCommit { commit: self.logref() })?;
+        if &actual != expected {
+            return Err(LogicalErr::CommitHashMismatch {
+                log: self.log.clone(),
+                lsn: self.lsn,
+                expected: expected.clone(),
+                actual,
+            });
+        }
+        Ok(())
     }
 
     pub fn with_log_id(self, log: LogId) -> Self {
@@ -83,6 +454,16 @@ impl Commit {
     /// commit's LSN in the list.
     pub fn with_checkpoints(self, checkpoints: ThinVec<LSN>) -> Self {
         Self { checkpoints, ..self }
+    }
+
+    /// Sets the leaf hash index for read-path integrity verification.
+    pub fn with_leaf_hashes(self, leaf_hashes: LeafHashIndex) -> Self {
+        Self { leaf_hashes, ..self }
+    }
+
+    /// Sets whether leaf hashes are required for this and all subsequent commits.
+    pub fn with_leaf_hashes_required(self, required: bool) -> Self {
+        Self { leaf_hashes_required: required, ..self }
     }
 
     pub fn log(&self) -> &LogId {
@@ -184,11 +565,12 @@ impl SegmentIdx {
         let first_page = self.pageset.iter().next().unwrap_or(PageIdx::FIRST);
         self.frames
             .iter()
-            .scan((0, first_page), |(bytes_acc, pages_acc), frame| {
-                let bytes = *bytes_acc..(*bytes_acc + frame.frame_size);
+            .scan((0u64, first_page), |(bytes_acc, pages_acc), frame| {
+                let end = bytes_acc.saturating_add(frame.frame_size);
+                let bytes = *bytes_acc..end;
                 let pages = *pages_acc..=frame.last_pageidx;
 
-                *bytes_acc += frame.frame_size;
+                *bytes_acc = end;
                 *pages_acc = frame.last_pageidx.saturating_next();
 
                 Some((bytes, pages))
@@ -306,6 +688,15 @@ mod tests {
     use test_log::test;
 
     use super::*;
+
+    #[test]
+    fn leaf_index_rejects_page_zero() {
+        use bilrost::OwnedMessage;
+        let commit = Commit::default().with_leaf_hashes(LeafHashIndex {
+            data: Bytes::from_static(&[0; LEAF_HASH_ENTRY_SIZE]),
+        });
+        assert!(Commit::decode(commit.encode_to_bytes()).is_err());
+    }
 
     #[test]
     fn test_frame_for_pageidx() {

@@ -3,6 +3,8 @@
 * in order by `PageIdx`.
 */
 
+use std::io::{self, Read};
+
 use crate::core::{
     PageCount, PageIdx,
     commit::SegmentFrameIdx,
@@ -10,7 +12,7 @@ use crate::core::{
 };
 use bytes::{Bytes, BytesMut};
 use thin_vec::ThinVec;
-use zstd::zstd_safe::{CCtx, CParameter, DCtx, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective};
+use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective};
 
 /// The maximum number of pages per Frame.
 /// At 4k per page this is 256k
@@ -163,25 +165,27 @@ impl SegmentBuilder {
     }
 }
 
-pub fn segment_frame_iter<'a>(frame: &'a [u8]) -> impl Iterator<Item = Page> + 'a {
-    let mut dctx = DCtx::create();
-    let mut in_buf = InBuffer::around(frame);
-
+/// Decode complete pages from a range of consecutive Zstandard frames.
+pub fn segment_frame_iter(frame: &[u8]) -> impl Iterator<Item = io::Result<Page>> + '_ {
+    // Keep initialization and read failures in the iterator's error channel.
+    let mut decoder = Some(zstd::stream::read::Decoder::with_buffer(frame));
     std::iter::from_fn(move || {
+        let mut reader = match decoder.take()? {
+            Ok(reader) => reader,
+            Err(err) => return Some(Err(err)),
+        };
         let mut page = BytesMut::zeroed(PAGESIZE.as_usize());
-        let mut out_buf = OutBuffer::around(page.as_mut());
-
-        while out_buf.pos() < out_buf.capacity() {
-            let n = dctx
-                .decompress_stream(&mut out_buf, &mut in_buf)
-                .expect("BUG: failed to decompress segment frame");
-            assert!(
-                n > 0 || out_buf.pos() == out_buf.capacity(),
-                "BUG: reached end of frame before filling page"
-            );
+        match reader.read(&mut page) {
+            Ok(0) => None,
+            Err(err) => Some(Err(err)),
+            Ok(n) => {
+                if let Err(err) = reader.read_exact(&mut page[n..]) {
+                    return Some(Err(err));
+                }
+                decoder = Some(Ok(reader));
+                Some(Ok(Page::try_from(page).expect("allocated one full page")))
+            }
         }
-
-        Some(Page::try_from(page).expect("BUG: invalid page"))
     })
 }
 
@@ -228,13 +232,13 @@ mod test {
         // First frame: pages 1-64
         let frame1 = &data[..frames[0].frame_size() as usize];
         for (i, page) in segment_frame_iter(frame1).take(64).enumerate() {
-            assert_eq!(page, Page::test_filled((i + 1) as u8));
+            assert_eq!(page.unwrap(), Page::test_filled((i + 1) as u8));
         }
 
         // Second frame: pages 65-96
         let frame2 = &data[frames[0].frame_size() as usize..];
         for (i, page) in segment_frame_iter(frame2).take(32).enumerate() {
-            assert_eq!(page, Page::test_filled((i + 65) as u8));
+            assert_eq!(page.unwrap(), Page::test_filled((i + 65) as u8));
         }
     }
 
@@ -266,13 +270,13 @@ mod test {
         // First frame: pages 1-64
         let frame1 = &data[..frames[0].frame_size() as usize];
         for page in segment_frame_iter(frame1).take(64) {
-            assert_eq!(page, Page::EMPTY);
+            assert_eq!(page.unwrap(), Page::EMPTY);
         }
 
         // Second frame: pages 65-96
         let frame2 = &data[frames[0].frame_size() as usize..];
         for page in segment_frame_iter(frame2).take(32) {
-            assert_eq!(page, Page::EMPTY);
+            assert_eq!(page.unwrap(), Page::EMPTY);
         }
     }
 }

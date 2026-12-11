@@ -1,4 +1,7 @@
-use std::ops::RangeInclusive;
+use std::{
+    hash::{Hash, Hasher},
+    ops::RangeInclusive,
+};
 
 use crate::core::{
     LogId, PageCount,
@@ -9,10 +12,21 @@ use thin_vec::{ThinVec, thin_vec};
 
 /// A `Snapshot` represents a logical view of a Volume, possibly made
 /// up of LSN ranges from multiple Logs.
-#[derive(Clone, Hash)]
+#[derive(Clone)]
 pub struct Snapshot {
     pub page_count: PageCount,
     path: ThinVec<LogRangeRef>,
+    // Only volume snapshots can identify their first range as the local log.
+    local_head: bool,
+}
+
+// SQLite derives its file change counter from snapshot identity. The role of
+// a log on this peer is separate from the contents of the snapshot.
+impl Hash for Snapshot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.page_count.hash(state);
+        self.path.hash(state);
+    }
 }
 
 /// A reference to a Log and a range of LSNs within that Log.
@@ -43,13 +57,26 @@ impl Snapshot {
         assert!(!lsns.is_empty());
         Self {
             page_count,
+            local_head: false,
             path: thin_vec![LogRangeRef { log, lsns }],
         }
+    }
+
+    pub(crate) fn new_local(log: LogId, lsns: RangeInclusive<LSN>, page_count: PageCount) -> Self {
+        Self {
+            local_head: true,
+            ..Self::new(log, lsns, page_count)
+        }
+    }
+
+    pub(crate) fn is_local_log(&self, log: &LogId) -> bool {
+        self.local_head && self.head().is_some_and(|(head, _)| log == head)
     }
 
     pub fn empty() -> Self {
         Self {
             page_count: PageCount::ZERO,
+            local_head: false,
             path: thin_vec![],
         }
     }

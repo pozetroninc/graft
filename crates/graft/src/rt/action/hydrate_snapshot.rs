@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use itertools::Itertools;
 
 use crate::{
-    GraftErr,
+    GraftErr, LogicalErr,
+    core::{PageIdx, commit::SegmentRangeRef, pageset::PageSet},
     local::fjall_storage::FjallStorage,
     remote::Remote,
     rt::action::{Action, fetch_segment::FetchSegment},
@@ -13,25 +14,66 @@ use crate::{
 
 const HYDRATE_CONCURRENCY: usize = 5;
 
-/// Downloads all missing pages for a Snapshot.
+/// Downloads missing frames and verifies all visible cached pages.
 #[derive(Debug)]
 pub struct HydrateSnapshot {
     pub snapshot: Snapshot,
+    pub require_leaf_hashes: bool,
 }
 
 impl Action for HydrateSnapshot {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
-        let missing_frames = storage.read().find_missing_frames(&self.snapshot)?;
-        futures::stream::iter(
-            missing_frames
-                .into_iter()
-                // coalesce adjacent frames to minimize requests
-                .coalesce(|a, b| a.coalesce(b)),
-        )
-        .map(Ok)
-        .try_for_each_concurrent(HYDRATE_CONCURRENCY, |range| {
-            FetchSegment { range }.run(storage.clone(), remote.clone())
-        })
-        .await
+        let reader = storage.read();
+        let mut remaining = self
+            .snapshot
+            .page_count
+            .last_pageidx()
+            .map(|last| PageSet::from_range(PageIdx::FIRST..=last))
+            .unwrap_or_default();
+        let mut fetches = Vec::new();
+        for stored in reader.commit_headers(&self.snapshot) {
+            let stored = stored?;
+            let commit = &stored.header;
+            if !stored.verified {
+                // Old inline indexes may predate fetch-time validation. A
+                // strict reader may also be opening an existing permissive store.
+                commit.verify_leaf_index(reader.required_from(
+                    &self.snapshot,
+                    &commit.log,
+                    self.require_leaf_hashes,
+                )?)?;
+            }
+            let Some(idx) = commit.nonempty_segment() else {
+                continue;
+            };
+            let hashes = stored.page_hashes();
+            let mut missing = PageSet::EMPTY;
+            for pageidx in remaining.cut(&idx.pageset).iter() {
+                if let Some(page) = reader.read_page(idx.sid.clone(), pageidx)? {
+                    hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
+                } else {
+                    missing.insert(pageidx);
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            let frames = idx
+                .iter_frames(|range| missing.contains_any(range))
+                .coalesce(SegmentRangeRef::coalesce)
+                .collect_vec();
+            for range in frames {
+                missing.cut(&range.pageset);
+                fetches.push(FetchSegment { range, leaf_hashes: hashes.clone() });
+            }
+            if let Some(pageidx) = missing.first() {
+                return Err(LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx }.into());
+            }
+        }
+        futures::stream::iter(fetches.into_iter().map(Ok))
+            .try_for_each_concurrent(HYDRATE_CONCURRENCY, |fetch| {
+                fetch.run(storage.clone(), remote.clone())
+            })
+            .await
     }
 }

@@ -11,6 +11,7 @@ use graft_test::GraftTestRuntime;
 
 #[test]
 fn test_snapshot_correct_after_pull() -> anyhow::Result<()> {
+    let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
 
     let remote = LogId::random();
@@ -62,6 +63,7 @@ fn test_snapshot_correct_after_pull() -> anyhow::Result<()> {
 
 #[test]
 fn test_latest_snapshot_correct_after_pull() -> anyhow::Result<()> {
+    let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
 
     let remote = LogId::random();

@@ -1,13 +1,14 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::core::{
     LogId,
+    logref::LogRef,
     lsn::{LSN, LSNRangeExt},
 };
-use range_set_blaze::RangeOnce;
 use tokio_stream::StreamExt;
 
 use crate::{
+    err::LogicalErr,
     local::fjall_storage::FjallStorage,
     remote::Remote,
     rt::action::{Action, Result},
@@ -18,53 +19,74 @@ use crate::{
 pub struct FetchLog {
     pub log: LogId,
     pub max_lsn: Option<LSN>,
+    /// Additional requirement for this fetch (e.g. strict mode). The observed
+    /// per-log boundary in storage always applies.
+    pub leaf_hash_min_lsn: Option<LSN>,
 }
 
 impl Action for FetchLog {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<()> {
-        let reader = storage.read();
-        let mut batch = storage.batch();
-
-        // calculate the lsn range to retrieve
-        let start = reader
+        let start = storage
+            .read()
             .latest_lsn(&self.log)?
             .map_or(LSN::FIRST, |lsn| lsn.next());
-        let end = self.max_lsn.unwrap_or(LSN::LAST);
-        let lsns = start..=end;
-
+        let lsns = start..=self.max_lsn.unwrap_or(LSN::LAST);
         tracing::debug!(log = ?self.log, lsns = %lsns.to_string(), "fetching log");
 
-        // figure out which lsns we are missing
-        let existing_lsns = storage.read().lsns(&self.log, &lsns)?;
-        let missing_lsns =
-            (RangeOnce::new(lsns) - existing_lsns.into_ranges()).flat_map(|r| r.iter());
-
-        let mut seen_lsns = HashSet::new();
-        let mut checkpoints = HashSet::new();
-
-        // fetch missing lsns
-        let mut commits = remote.stream_commits_ordered(&self.log, missing_lsns);
-        while let Some(commit) = commits.try_next().await? {
-            seen_lsns.insert(commit.lsn);
-            // keep track of checkpoints that we need to re-fetch
-            checkpoints.extend(
-                commit
-                    .checkpoints
-                    .iter()
-                    .copied()
-                    .filter(|lsn| !seen_lsns.contains(lsn)),
-            );
-            batch.write_commit(commit);
-        }
-
-        // fetch missing checkpoints
-        if !checkpoints.is_empty() {
-            let mut commits = remote.stream_commits_ordered(&self.log, checkpoints);
+        let mut fetched = Vec::new();
+        let collected: Result<()> = async {
+            let mut checkpoints = BTreeSet::new();
+            let mut commits = remote.stream_commits_ordered(&self.log, lsns.iter());
             while let Some(commit) = commits.try_next().await? {
-                batch.write_commit(commit);
+                for &lsn in commit.checkpoints() {
+                    if lsn > commit.lsn {
+                        return Err(LogicalErr::InvalidCheckpoint {
+                            checkpoint: LogRef::new(self.log.clone(), lsn),
+                        }
+                        .into());
+                    }
+                    // The main stream already retrieved every LSN from start to this commit.
+                    if lsn < start {
+                        checkpoints.insert(lsn);
+                    }
+                }
+                fetched.push(commit);
             }
+
+            let mut commits = remote.stream_commits_ordered(&self.log, checkpoints.iter().copied());
+            for &lsn in &checkpoints {
+                let commit =
+                    commits
+                        .try_next()
+                        .await?
+                        .ok_or_else(|| LogicalErr::InvalidCheckpoint {
+                            checkpoint: LogRef::new(self.log.clone(), lsn),
+                        })?;
+                fetched.push(commit);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = collected {
+            // The fetch failed before anything could be stored. A binding
+            // that checked out earlier in it has still been observed, so the
+            // log keeps that boundary.
+            if let Err(boundary_err) = storage.read_write().record_verified_boundary(
+                &self.log,
+                &fetched,
+                self.leaf_hash_min_lsn,
+            ) {
+                tracing::warn!(?boundary_err, "failed to record the observed boundary");
+            }
+            return Err(err);
         }
 
-        Ok(batch.commit()?)
+        // Take the write lock only after network I/O. A concurrent push or
+        // fetch may have stored one of these commits or established a boundary.
+        Ok(storage.read_write().store_fetched_commits(
+            &self.log,
+            fetched,
+            self.leaf_hash_min_lsn,
+        )?)
     }
 }

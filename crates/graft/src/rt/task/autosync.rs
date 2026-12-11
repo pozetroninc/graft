@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fmt::Debug, sync::Arc};
 
-use crate::core::VolumeId;
+use crate::core::{VolumeId, lsn::LSN};
 use futures::stream::FuturesUnordered;
 use tokio::time::Interval;
 use tokio_stream::StreamExt;
@@ -18,11 +18,12 @@ use crate::{
 
 pub struct AutosyncTask {
     ticker: Interval,
+    require_leaf_hashes: bool,
 }
 
 impl AutosyncTask {
-    pub fn new(ticker: Interval) -> Self {
-        Self { ticker }
+    pub fn new(ticker: Interval, require_leaf_hashes: bool) -> Self {
+        Self { ticker, require_leaf_hashes }
     }
 }
 
@@ -47,7 +48,6 @@ impl Task for AutosyncTask {
                 Pull { vid: VolumeId },
             }
 
-            // a set of LogIds to fetch
             let mut fetches = HashSet::new();
             // a set of actions to execute
             let mut actions = vec![];
@@ -62,7 +62,12 @@ impl Task for AutosyncTask {
                     let local_changes = volume.local_changes(latest_local).is_some();
                     let remote_changes = volume.remote_changes(latest_remote).is_some();
 
-                    if remote_changes && local_changes {
+                    if volume.pending_commit().is_some() {
+                        // An interrupted push looks like divergence once its
+                        // commit has been fetched. Recovery runs first.
+                        fetches.insert(volume.remote);
+                        actions.push(Subtask::Push { vid: volume.vid })
+                    } else if remote_changes && local_changes {
                         // volume has diverged and requires user/app intervention
                     } else if remote_changes {
                         actions.push(Subtask::Pull { vid: volume.vid })
@@ -77,9 +82,17 @@ impl Task for AutosyncTask {
             }
 
             // execute all scheduled fetches
+            let require_leaf_hashes = self.require_leaf_hashes;
             let mut futures: FuturesUnordered<_> = fetches
                 .into_iter()
-                .map(|log| FetchLog { log, max_lsn: None }.run(storage.clone(), remote.clone()))
+                .map(|log| {
+                    FetchLog {
+                        log,
+                        max_lsn: None,
+                        leaf_hash_min_lsn: require_leaf_hashes.then_some(LSN::FIRST),
+                    }
+                    .run(storage.clone(), remote.clone())
+                })
                 .collect();
             while let Some(result) = futures.next().await {
                 if let Err(err) = result {
@@ -93,7 +106,7 @@ impl Task for AutosyncTask {
                 .map(|action| async {
                     match action {
                         Subtask::Push { vid } => {
-                            RemoteCommit { vid }
+                            RemoteCommit { vid, require_leaf_hashes }
                                 .run(storage.clone(), remote.clone())
                                 .await
                         }
