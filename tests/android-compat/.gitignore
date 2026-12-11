@@ -1,0 +1,20 @@
+# Build artifacts
+rust-test/target/
+jni-bridge/target/
+
+# Stripped test binaries (built by build.sh)
+graft-android-test
+graft-lock-test
+
+# Native libraries (built by build.sh, large binaries)
+app/src/main/jniLibs/
+
+# Gradle build artifacts
+.gradle/
+app/build/
+build/
+local.properties
+
+# IDE
+.idea/
+*.iml
