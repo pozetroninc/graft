@@ -2,6 +2,9 @@
 name = "graft-android-jni"
 version = "0.1.0"
 edition = "2024"
+# std::fs::File::try_lock (used by fjall for its database lock) only supports
+# Android from Rust 1.98; older toolchains fail with "try_lock() not supported".
+rust-version = "1.98"
 
 [workspace]
 
@@ -20,4 +23,5 @@ rand = "0.10"
 rusqlite = { version = "0.38", features = ["bundled"] }
 sqlite-plugin = { version = "0.9.0", default-features = false, features = ["static"] }
 static_assertions = "1.1"
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync"] }

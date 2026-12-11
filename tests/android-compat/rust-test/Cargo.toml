@@ -2,6 +2,9 @@
 name = "graft-android-test"
 version = "0.1.0"
 edition = "2024"
+# std::fs::File::try_lock (used by fjall for its database lock) only supports
+# Android from Rust 1.98; older toolchains fail with "try_lock() not supported".
+rust-version = "1.98"
 
 [workspace]
 
@@ -9,12 +12,17 @@ edition = "2024"
 name = "graft-android-test"
 path = "src/main.rs"
 
+[[bin]]
+name = "graft-lock-test"
+path = "src/lock_test.rs"
+
 [dependencies]
 graft = { path = "../../../crates/graft", features = ["testutil"] }
 graft-sqlite = { path = "../../../crates/graft-sqlite" }
 graft-tracing = { path = "../../../crates/graft-tracing" }
 
 bytes = "1"
+fjall = "3"
 precept = { version = "0.3.0", features = ["enabled"] }
 rand = "0.10"
 rusqlite = { version = "0.38", features = ["bundled"] }

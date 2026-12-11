@@ -1,11 +1,10 @@
 # Build artifacts
 rust-test/target/
 jni-bridge/target/
-rust-test/Cargo.lock
-jni-bridge/Cargo.lock
 
-# Stripped test binary (built by build.sh)
+# Stripped test binaries (built by build.sh)
 graft-android-test
+graft-lock-test
 
 # Native libraries (built by build.sh, large binaries)
 app/src/main/jniLibs/

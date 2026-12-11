@@ -4,6 +4,7 @@ struct ContentView: View {
     @State private var results: [TestResult] = []
     @State private var overallStatus: String = "Running..."
     @State private var hasRun = false
+    @State private var finished = false
 
     var body: some View {
         NavigationView {
@@ -13,8 +14,8 @@ struct ContentView: View {
                         Text(overallStatus)
                             .font(.headline)
                         Spacer()
-                        if hasRun {
-                            let allPassed = results.allSatisfy { $0.passed }
+                        if finished {
+                            let allPassed = GraftBridge.allPassed(results)
                             Image(systemName: allPassed ? "checkmark.circle.fill" : "xmark.circle.fill")
                                 .foregroundColor(allPassed ? .green : .red)
                                 .font(.title2)
@@ -49,11 +50,15 @@ struct ContentView: View {
                 let testResults = GraftBridge.runSQLiteTest()
                 DispatchQueue.main.async {
                     results = testResults
-                    let allPassed = testResults.allSatisfy { $0.passed }
+                    // Passing requires every expected result to be present, so
+                    // a step that was skipped cannot be mistaken for success.
+                    let allPassed = GraftBridge.allPassed(testResults)
                     let passCount = testResults.filter { $0.passed }.count
+                    let expectedCount = GraftBridge.expectedTestNames.count
                     overallStatus = allPassed
-                        ? "ALL PASSED (\(passCount)/\(testResults.count))"
-                        : "FAILED (\(passCount)/\(testResults.count) passed)"
+                        ? "ALL PASSED (\(passCount)/\(expectedCount))"
+                        : "FAILED (\(passCount)/\(expectedCount) passed)"
+                    finished = true
                 }
             }
         }
