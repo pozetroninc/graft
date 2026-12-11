@@ -1,7 +1,7 @@
 /*
-* Segments are sequences of compressed ZStd frames. All pages in a Segment is stored
-* in order by `PageIdx`.
-*/
+ * Segments are sequences of compressed ZStd frames. All pages in a Segment is stored
+ * in order by `PageIdx`.
+ */
 
 use crate::core::{
     PageCount, PageIdx,
